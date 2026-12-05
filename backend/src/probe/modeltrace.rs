@@ -73,7 +73,7 @@ pub struct ModelTraceResult {
     pub fingerprint: String,
     /// 指纹库是否认识判定所用的模型；不认识时结果只是最像的已知模型，不能证实或否定
     pub in_bank: bool,
-    /// 判定所用的指纹库版本（ModelTrace 提交）
+    /// 指纹库版本（ModelTrace 提交）
     pub bank_commit: String,
     pub used_outputs: usize,
     pub outputs: Vec<OutputInfo>,
@@ -83,6 +83,21 @@ pub struct ModelTraceResult {
     pub prediction_name: String,
     pub probability: f64,
     pub probability_of_probed: f64,
+    /// v6 开放集决策（`accept` / `reject`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    /// v6 拒识原因标识
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_reason: Option<String>,
+    /// v6 拒识原因中文说明
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_reason_zh: Option<String>,
+    /// v6 库外/未知来源概率
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_probability: Option<f64>,
+    /// v6 闭集条件概率
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_library_probability: Option<f64>,
     pub candidates: Vec<Candidate>,
     pub families: Vec<Family>,
 }
@@ -104,7 +119,7 @@ pub fn analyze(
     challenges: &[Challenge],
     completions: &[Completion],
 ) -> ModelTraceResult {
-    let target = fingerprint::fingerprint_of(model);
+    let target = bank.resolve_model(model);
     let outputs: Vec<Output<'_>> = challenges
         .iter()
         .zip(completions)
@@ -143,6 +158,11 @@ pub fn analyze(
         prediction_name: String::new(),
         probability: 0.0,
         probability_of_probed: 0.0,
+        decision: None,
+        reject_reason: None,
+        reject_reason_zh: None,
+        unknown_probability: None,
+        in_library_probability: None,
         candidates: Vec::new(),
         families: Vec::new(),
     };
@@ -153,6 +173,11 @@ pub fn analyze(
     result.prediction = analysis.prediction;
     result.prediction_name = analysis.prediction_name;
     result.probability = analysis.probability;
+    result.decision = analysis.decision;
+    result.reject_reason = analysis.reject_reason;
+    result.reject_reason_zh = analysis.reject_reason_zh;
+    result.unknown_probability = analysis.unknown_probability;
+    result.in_library_probability = analysis.in_library_probability;
     result.families = analysis
         .family_probabilities
         .into_iter()
@@ -178,7 +203,7 @@ fn percent(p: f64) -> String {
     format!("{:.0}%", p * 100.0)
 }
 
-/// 判定。概率是闭集的：库外模型会被归到最近的候选，所以不认识的模型一律未判定
+/// 判定。v6 带开放集拒识；旧版与库外未收录模型不作误判
 #[must_use]
 pub fn verdict(r: &ModelTraceResult) -> Verdict {
     let valid = format!("{}/{} 份回答有效", r.used_outputs, r.outputs.len());
@@ -206,7 +231,40 @@ pub fn verdict(r: &ModelTraceResult) -> Verdict {
             ),
         );
     }
-    if r.prediction == target && r.probability_of_probed >= OK_PROBABILITY {
+    if let Some(decision) = r.decision.as_deref() {
+        if decision == "reject" {
+            if r.reject_reason.as_deref() == Some("outside_library_or_incompatible") {
+                return Verdict::new(
+                    Level::Unknown,
+                    format!(
+                        "指纹库拒绝归因：{}（{valid}）",
+                        r.reject_reason_zh
+                            .as_deref()
+                            .unwrap_or("未知/库外来源概率过高")
+                    ),
+                );
+            }
+            return Verdict::new(
+                Level::Suspect,
+                format!(
+                    "与 {name} 的吻合度为 {}，最像 {}（{}）；{}（{valid}）",
+                    percent(r.probability_of_probed),
+                    r.prediction_name,
+                    percent(r.probability),
+                    r.reject_reason_zh.as_deref().unwrap_or("未达显著优势阈值")
+                ),
+            );
+        }
+        if decision == "accept" && r.prediction == target {
+            return Verdict::new(
+                Level::Ok,
+                format!(
+                    "指纹与 {name} 吻合（{}，{valid}）",
+                    percent(r.probability_of_probed)
+                ),
+            );
+        }
+    } else if r.prediction == target && r.probability_of_probed >= OK_PROBABILITY {
         return Verdict::new(
             Level::Ok,
             format!(

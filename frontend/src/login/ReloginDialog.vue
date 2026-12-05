@@ -356,13 +356,13 @@ onUnmounted(() => {
     :close-on-press-escape="!running"
     :before-close="() => !running"
   >
-    <div class="flex flex-col gap-3.5 text-cp-sm">
+    <div class="flex flex-col gap-3.5 text-z-sm">
       <div class="relogin-summary" role="status" aria-live="polite">
-        <div class="flex flex-wrap items-center justify-between gap-2 text-cp-xs">
-          <span class="font-medium text-cp-text">{{ summaryText }}</span>
-          <div class="flex flex-wrap items-center gap-3 tabular-nums text-cp-text-secondary">
-            <span v-if="succeededItems.length" class="text-cp-success-text font-medium">成功 {{ succeededItems.length }}</span>
-            <span v-if="failedItems.length" class="text-cp-error font-medium">失败 {{ failedItems.length }}</span>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-z-xs">
+          <span class="font-medium text-z-text">{{ summaryText }}</span>
+          <div class="flex flex-wrap items-center gap-3 tabular-nums text-z-text-secondary">
+            <span v-if="succeededItems.length" class="text-z-success-text font-medium">成功 {{ succeededItems.length }}</span>
+            <span v-if="failedItems.length" class="text-z-error font-medium">失败 {{ failedItems.length }}</span>
             <span v-if="skippedCount">跳过 {{ skippedCount }}</span>
           </div>
         </div>
@@ -373,7 +373,7 @@ onUnmounted(() => {
             :style="{ width: `${progressPercent}%` }"
           />
         </div>
-        <p v-if="skippedCount" class="m-0 text-cp-xs text-cp-text-tertiary">
+        <p v-if="skippedCount" class="m-0 text-z-xs text-z-text-tertiary">
           已跳过 {{ skippedCount }} 个未保存密码或已停用的账号
         </p>
       </div>
@@ -392,7 +392,7 @@ onUnmounted(() => {
               :data-state="itemDotState(item)"
             />
             <span class="min-w-0 flex flex-1 items-center gap-2">
-              <span class="truncate font-medium text-cp-text" :title="item.target.email || item.target.name">
+              <span class="truncate font-medium text-z-text" :title="item.target.email || item.target.name">
                 {{ item.target.email || item.target.name }}
               </span>
               <span v-if="item.planType || item.target.planType" class="account-plan">
@@ -415,8 +415,8 @@ onUnmounted(() => {
             </ZTag>
             <span
               v-else
-              class="shrink-0 text-cp-xs tabular-nums"
-              :class="item.state === 'running' ? 'text-cp-primary font-medium' : 'text-cp-text-tertiary'"
+              class="shrink-0 text-z-xs tabular-nums"
+              :class="item.state === 'running' ? 'text-z-primary font-medium' : 'text-z-text-tertiary'"
             >
               {{ itemStatusText(item) }}
             </span>
@@ -448,7 +448,7 @@ onUnmounted(() => {
             </div>
             <div v-if="!running" class="relogin-error-actions">
               <template v-if="item.choices?.length">
-                <span class="text-cp-xs text-cp-text-secondary">
+                <span class="text-z-xs text-z-text-secondary">
                   选{{ item.choices[0]?.kind === 'organization' ? '组织' : '工作区' }}重试：
                 </span>
                 <ZButton

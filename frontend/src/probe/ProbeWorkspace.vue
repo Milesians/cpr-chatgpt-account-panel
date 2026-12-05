@@ -3,6 +3,7 @@ import type { Account } from '../api'
 import type { AccountLoginStatus } from '../login/helpers'
 import type { ReloginTarget } from '../login/ReloginDialog.vue'
 import type { Models, Overview, OverviewAccount } from './api'
+import type { BatchSettingsResult } from './batch-settings'
 import type { DetailTab } from './components/ManagedAccount.vue'
 import { ZButton } from '@codex-proxy/ui'
 import { Activity, ArrowLeft, ChevronRight, CreditCard, KeyRound, RefreshCw, Settings, UserPlus } from '@lucide/vue'
@@ -13,6 +14,7 @@ import { loginApi } from '../login/client'
 import LoginPage from '../login/LoginPage.vue'
 import ReloginDialog from '../login/ReloginDialog.vue'
 import { api } from './api'
+import { formatBatchSettingsNotice } from './batch-settings'
 import AccountList from './components/AccountList.vue'
 import BatchConfigDialog from './components/BatchConfigDialog.vue'
 import BatchProbeDialog from './components/BatchProbeDialog.vue'
@@ -32,9 +34,10 @@ const overview = shallowRef<Overview | null>(null)
 const panel = shallowRef<Account[] | null>(null)
 const panelById = computed(() => new Map(panel.value?.map(a => [a.id, a])))
 const models = shallowRef<Models | null>(null)
-const loginInfo = shallowRef<AccountLoginStatus[]>([])
-const loginById = computed(() => new Map(loginInfo.value.map(a => [a.accountId, a])))
-const savedPasswords = computed(() => new Set(loginInfo.value.filter(a => a.hasPassword).map(a => a.accountId)))
+const loginInfo = shallowRef<AccountLoginStatus[] | null>(null)
+const loginById = computed(() => new Map((loginInfo.value ?? []).map(a => [a.accountId, a])))
+const loginLoadedMap = computed(() => loginInfo.value ? loginById.value : null)
+const savedPasswords = computed(() => new Set((loginInfo.value ?? []).filter(a => a.hasPassword).map(a => a.accountId)))
 const visibleAccountIds = ref<string[]>([])
 const loading = ref(false)
 const panelLoading = ref(false)
@@ -281,13 +284,29 @@ function batchProbe(accounts: OverviewAccount[]) {
   batchProbeOpen.value = true
 }
 function batchConfig(ids: string[]) {
+  if (loginInfo.value === null)
+    void loadLogin()
   batchConfigIds.value = ids
   batchConfigOpen.value = true
 }
-function batchConfigDone(count: number) {
-  noticeTone.value = 'ok'
-  notice.value = `已更新 ${count} 个账号的测票配置`
-  void load()
+function batchConfigDone(result: BatchSettingsResult) {
+  const onlyFailedAutoLogin = Boolean(
+    result.autoLogin?.enabled
+    && result.autoLogin.updated === 0
+    && !result.probe,
+  )
+  noticeTone.value = onlyFailedAutoLogin ? 'error' : 'ok'
+  notice.value = formatBatchSettingsNotice(result)
+  if (result.probe)
+    void load()
+  if (result.autoLogin)
+    void loadLogin()
+}
+function batchConfigPartialSaved(result: BatchSettingsResult) {
+  if (result.probe)
+    void load()
+  if (result.autoLogin)
+    void loadLogin()
 }
 
 watch(hours, load)
@@ -317,7 +336,7 @@ onUnmounted(() => { clearTimeout(noticeTimer); if (batch.value) batch.value.stop
           <ArrowLeft :size="16" aria-hidden="true" /> 返回列表
         </ZButton>
         <div class="min-w-0 flex-1">
-          <h1 class="m-0 text-lg font-semibold text-cp-text">导入账号</h1>
+          <h1 class="m-0 text-lg font-semibold text-z-text">导入账号</h1>
         </div>
       </header>
       <LoginPage @accounts-changed="refresh" />
@@ -328,7 +347,7 @@ onUnmounted(() => { clearTimeout(noticeTimer); if (batch.value) batch.value.stop
           <span class="monitor-brand"><Activity :size="22" aria-hidden="true" /></span>
           <div class="min-w-0">
             <h1 class="m-0 text-xl font-semibold tracking-tight">ChatGPT 账号</h1>
-            <p class="m-0 mt-1 text-cp-xs text-cp-text-tertiary">
+            <p class="m-0 mt-1 text-z-xs text-z-text-tertiary">
               <template v-if="overview || panel">
                 {{ panel?.length ?? probeAccounts.length }} 个账号
                 <template v-if="attention"> · {{ attention }} 个探测需关注</template>
@@ -385,7 +404,7 @@ onUnmounted(() => { clearTimeout(noticeTimer); if (batch.value) batch.value.stop
 
     <div v-if="batch" class="probe-selection-bar bulk-status" role="status" aria-live="polite">
       <div class="bulk-status-main">
-        <span class="text-cp-sm tabular-nums">{{ batchLabel[batch.kind] }}：{{ batch.done }} / {{ batch.total }}<template v-if="batch.failed">，失败 {{ batch.failed }} 个</template></span>
+        <span class="text-z-sm tabular-nums">{{ batchLabel[batch.kind] }}：{{ batch.done }} / {{ batch.total }}<template v-if="batch.failed">，失败 {{ batch.failed }} 个</template></span>
         <div class="bulk-progress-track" aria-hidden="true">
           <div class="bulk-progress-fill" :style="{ width: `${batch.total ? Math.round((batch.done / batch.total) * 100) : 0}%` }" />
         </div>
@@ -397,7 +416,15 @@ onUnmounted(() => { clearTimeout(noticeTimer); if (batch.value) batch.value.stop
       :saved-models="{ turnstate: probeAccount.schedule.turnstate.model, modeltrace: probeAccount.schedule.modeltrace.model }" :models="models" @done="load"
     />
     <BatchProbeDialog v-model="batchProbeOpen" :accounts="batchProbeAccounts" :models="models" @done="load" />
-    <BatchConfigDialog v-model="batchConfigOpen" :account-ids="batchConfigIds" :models="models" @done="batchConfigDone" />
+    <BatchConfigDialog
+      v-model="batchConfigOpen"
+      :account-ids="batchConfigIds"
+      :models="models"
+      :login-info="loginLoadedMap"
+      :config="overview?.config ?? null"
+      @done="batchConfigDone"
+      @partial-saved="batchConfigPartialSaved"
+    />
     <ReloginDialog
       v-model="reloginOpen"
       :targets="reloginDialogTargets"

@@ -99,12 +99,12 @@ async function start() {
 
 <template>
   <ZDialog v-model="open" :title="`探测 ${accountName}`" width="44rem" :close-on-click-modal="!running">
-    <div class="flex flex-col gap-4 text-cp-sm">
+    <div class="flex flex-col gap-4 text-z-sm">
       <div class="flex flex-wrap items-center gap-3">
         <ZSegmented v-model="method" :options="methodOptions" aria-label="探测方法" :disabled="running" />
         <ZSelect v-model="model" :options="modelOptions" filterable placeholder="选择模型" class="min-w-56 flex-1" :disabled="running" />
       </div>
-      <p class="m-0 text-cp-text-secondary">
+      <p class="m-0 text-z-text-secondary">
         <template v-if="method === 'turnstate'">
           测票：直连 Codex 后端，走账号在 CPR 绑定的代理，拿一张票再最多带回 3 次，看上游是否接受。
         </template>
@@ -112,21 +112,21 @@ async function start() {
           ModelTrace：经 CPR 的模型链（指定这个账号）发 3 道“选整数”的题，按数字分布和指纹库比对；用插件设置里配置的 Client Key，计入它的用量。
         </template>
       </p>
-      <div v-if="plan?.blockers.length && !run" class="flex flex-col gap-1 rounded-cp bg-cp-warning-container px-3 py-2 text-cp-warning-on-container">
+      <div v-if="plan?.blockers.length && !run" class="flex flex-col gap-1 rounded-z bg-z-warning-container px-3 py-2 text-z-warning-on-container">
         <span v-for="b in plan.blockers" :key="b.code">{{ b.message }}</span>
       </div>
-      <div v-if="blockers.length" class="flex flex-col gap-1 rounded-cp bg-cp-warning-container px-3 py-2 text-cp-warning-on-container">
+      <div v-if="blockers.length" class="flex flex-col gap-1 rounded-z bg-z-warning-container px-3 py-2 text-z-warning-on-container">
         <span v-for="b in blockers" :key="b.code">{{ b.message }}</span>
       </div>
-      <p v-else-if="error" class="m-0 rounded-cp bg-cp-error-container px-3 py-2 text-cp-error-on-container">
+      <p v-else-if="error" class="m-0 rounded-z bg-z-error-container px-3 py-2 text-z-error-on-container">
         {{ error }}
       </p>
       <RunView v-if="run" :run="run" />
       <div v-if="plan">
-        <button type="button" class="text-cp-xs text-cp-text-tertiary underline-offset-2 hover:underline" @click="showRequest = !showRequest">
+        <button type="button" class="text-z-xs text-z-text-tertiary underline-offset-2 hover:underline" @click="showRequest = !showRequest">
           {{ showRequest ? '收起请求详情' : '请求详情' }}
         </button>
-        <pre v-if="showRequest" class="mt-2 max-h-72 overflow-auto rounded-cp bg-cp-fill-quaternary p-3 text-cp-xs">{{ JSON.stringify(plan.request, null, 2) }}</pre>
+        <pre v-if="showRequest" class="mt-2 max-h-72 overflow-auto rounded-z bg-z-fill-quaternary p-3 text-z-xs">{{ JSON.stringify(plan.request, null, 2) }}</pre>
       </div>
     </div>
     <template #footer>

@@ -104,28 +104,28 @@ function itemState(i: Item) {
 
 <template>
   <ZDialog v-model="open" title="批量探测" width="40rem" :close-on-click-modal="!running" :close-on-press-escape="!running" :before-close="() => !running">
-    <div class="flex flex-col gap-4 text-cp-sm">
+    <div class="flex flex-col gap-4 text-z-sm">
       <div class="flex flex-wrap items-center gap-3">
         <ZSegmented v-model="method" :options="methodOptions" size="small" :disabled="running || finished > 0" aria-label="批量探测的方法" />
         <ZSelect v-model="model" :options="modelOptions" filterable class="min-w-48 flex-1" :disabled="running" aria-label="批量探测的模型" />
-        <span class="w-full text-cp-xs text-cp-text-tertiary">同时探测 {{ CONCURRENCY }} 个；只探测，不修改账号的自动探测配置</span>
+        <span class="w-full text-z-xs text-z-text-tertiary">同时探测 {{ CONCURRENCY }} 个；只探测，不修改账号的自动探测配置</span>
       </div>
-      <p v-if="method === 'modeltrace'" class="m-0 text-cp-xs text-cp-text-secondary">ModelTrace 每个账号发 3 道题，用插件设置里配置的 Client Key，计入它的用量。</p>
-      <div v-if="finished" class="flex flex-wrap gap-3 text-cp-xs text-cp-text-secondary" role="status">
+      <p v-if="method === 'modeltrace'" class="m-0 text-z-xs text-z-text-secondary">ModelTrace 每个账号发 3 道题，用插件设置里配置的 Client Key，计入它的用量。</p>
+      <div v-if="finished" class="flex flex-wrap gap-3 text-z-xs text-z-text-secondary" role="status">
         <span>已完成 {{ finished }} / {{ items.length }}</span>
         <span v-if="summary.ok">正常 {{ summary.ok }}</span>
-        <span v-if="summary.suspect" class="text-cp-warning-text">疑似 {{ summary.suspect }}</span>
-        <span v-if="summary.degraded" class="text-cp-error">降智 {{ summary.degraded }}</span>
+        <span v-if="summary.suspect" class="text-z-warning-text">疑似 {{ summary.suspect }}</span>
+        <span v-if="summary.degraded" class="text-z-error">降智 {{ summary.degraded }}</span>
         <span v-if="summary.failed">失败 {{ summary.failed }}</span>
       </div>
       <ul class="batch-list">
         <li v-for="i in items" :key="i.account.id" class="batch-item">
           <span class="probe-state-dot" :data-state="itemState(i)" />
           <span class="min-w-0 flex-1">
-            <span class="block truncate text-cp-text">{{ i.account.email || i.account.name }}</span>
-            <span v-if="i.message" class="block truncate text-cp-xs text-cp-text-tertiary" :title="i.message">{{ i.message }}</span>
+            <span class="block truncate text-z-text">{{ i.account.email || i.account.name }}</span>
+            <span v-if="i.message" class="block truncate text-z-xs text-z-text-tertiary" :title="i.message">{{ i.message }}</span>
           </span>
-          <span class="shrink-0 text-cp-xs text-cp-text-secondary">{{ itemLabel(i) }}</span>
+          <span class="shrink-0 text-z-xs text-z-text-secondary">{{ itemLabel(i) }}</span>
         </li>
       </ul>
     </div>

@@ -254,11 +254,11 @@ async function copy(url: string, id: string) {
           :data-issue="paymentIssue(t.status) ?? undefined"
         >
           <div class="cell-item" data-label="账单日期">
-            <span class="font-semibold text-cp-text">{{ day(t.created_at_ms) }}</span>
+            <span class="font-semibold text-z-text">{{ day(t.created_at_ms) }}</span>
           </div>
 
           <div class="cell-item" data-label="金额">
-            <span class="font-semibold tabular-nums text-cp-text">{{ money(t.amount, t.currency) }}</span>
+            <span class="font-semibold tabular-nums text-z-text">{{ money(t.amount, t.currency) }}</span>
           </div>
 
           <div class="cell-item" data-label="状态">
@@ -268,7 +268,7 @@ async function copy(url: string, id: string) {
           </div>
 
           <div class="cell-item" data-label="套餐描述">
-            <span class="font-medium text-cp-text">{{ t.plan || '—' }}</span>
+            <span class="font-medium text-z-text">{{ t.plan || '—' }}</span>
           </div>
 
           <div class="invoice-box">

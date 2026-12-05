@@ -26,7 +26,7 @@ const max = computed(() => Math.max(0, ...shown.value.map(i => i.value)))
           <i v-if="colour" class="swatch" :style="{ background: colour(i.key) }" />
           {{ label(i.key) }}
         </span>
-        <span class="share-track"><i :style="{ width: `${max ? (i.value / max) * 100 : 0}%`, background: colour?.(i.key) ?? 'var(--cp-color-text-tertiary)' }" /></span>
+        <span class="share-track"><i :style="{ width: `${max ? (i.value / max) * 100 : 0}%`, background: colour?.(i.key) ?? 'var(--z-color-text-tertiary)' }" /></span>
         <span class="share-value">{{ shareOf(i, total) }}</span>
       </li>
     </ul>

@@ -2,11 +2,14 @@
 //!
 //! 移植自 ModelTrace 的 `static/fingerprint-core.js`
 //! （<https://github.com/xqy2006/ModelTrace>，MIT，见 `data/LICENSE.ModelTrace`），
-//! 经 ezou-manager 的 Go 版本转写。浮点运算保持原实现的顺序，结果用 JS 生成的
-//! 黄金向量逐项核对（`tests/fingerprint.rs`）。
+//! 同时兼容 Absolute-Dominance v6（`v6_portable`）与历史版本（`robust`）。浮点运算保持原实现
+//! 的顺序，结果用 JS 生成的黄金向量逐项核对（`tests/probe_fingerprint.rs`）。
 
 mod bank;
 mod challenge;
+mod v6_features;
+mod v6_score;
+mod v6_static;
 
 pub use bank::{Bank, BankModel, Calibration, EMBEDDED_BANK, EMBEDDED_COMMIT};
 pub use challenge::{Challenge, generate_challenges, system_random};
@@ -25,8 +28,8 @@ const MIN_VALID_NUMBERS: usize = 80;
 const MIN_VALID_RATIO: f64 = 0.55;
 
 /// 指纹库没有的模型按另一个模型的指纹判定；每一项都要有依据
-const ALIASES: &[(&str, &str)] = &[
-    // 2026-10-18 确认 gpt-6.1-sol 回答 ModelTrace 题目的方式和 gpt-6-astra 一样
+pub(crate) const ALIASES: &[(&str, &str)] = &[
+    // 2026-10-18 确认旧版指纹库中 gpt-6.1-sol 回答 ModelTrace 题目的方式和 gpt-6-astra 一样
     ("gpt-6.1-sol", "gpt-6-astra"),
 ];
 
@@ -58,6 +61,8 @@ pub struct ModelResult {
     pub model: String,
     pub display_name: String,
     pub probability: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_library_probability: Option<f64>,
     pub profile_similarity: f64,
     pub score: f64,
     pub family: String,
@@ -79,12 +84,28 @@ pub struct CalibrationInfo {
     pub cv_accuracy: f64,
 }
 
-/// 归属结果。概率是闭集的：库里没有的模型会被归到最相似的候选
+/// 归属结果。v6 包含开放集未知概率与显著优势拒识；旧版为纯闭集概率
 #[derive(Debug, Clone, Serialize)]
 pub struct Analysis {
     pub prediction: String,
     pub prediction_name: String,
     pub probability: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_library_probability: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_reason_zh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_probability: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_dominance_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_dominance_ratio: Option<f64>,
     pub used_outputs: usize,
     pub results: Vec<ModelResult>,
     pub diagnostics: Vec<Diagnostic>,
@@ -249,7 +270,7 @@ fn softmax(values: &[f64]) -> Vec<f64> {
 
 /// 1 减去观测计数与模型参考计数之间的归一化 Jensen-Shannon 距离
 #[allow(clippy::cast_precision_loss)]
-fn js_similarity(left: &[f64], right: &[f64]) -> f64 {
+pub(super) fn js_similarity(left: &[f64], right: &[f64]) -> f64 {
     let left_total = sum(left);
     let right_total = sum(right) + ALPHA * DIMENSION as f64;
     let p: Vec<f64> = left.iter().map(|v| v / left_total).collect();
@@ -268,17 +289,17 @@ fn js_similarity(left: &[f64], right: &[f64]) -> f64 {
     1.0 - (js / std::f64::consts::LN_2).sqrt()
 }
 
-fn first_non_empty<'a>(a: &'a str, b: &'a str) -> &'a str {
+pub(super) fn first_non_empty<'a>(a: &'a str, b: &'a str) -> &'a str {
     if a.is_empty() { b } else { a }
 }
 
-fn family_of(model: &BankModel) -> &str {
+pub(super) fn family_of(model: &BankModel) -> &str {
     first_non_empty(&model.family, "models")
 }
 
 impl Bank {
-    fn robust_score_counts(&self, counts: &[f64]) -> Vec<f64> {
-        let h = &self.robust.hellinger;
+    fn robust_score_counts(&self, robust: &bank::Robust, counts: &[f64]) -> Vec<f64> {
+        let h = &robust.hellinger;
         let feature = hellinger_feature(counts);
         let projected: Vec<f64> = feature
             .iter()
@@ -319,9 +340,14 @@ impl Bank {
         standardize(&fused)
     }
 
-    fn robust_score_numbers(&self, numbers: &[usize]) -> Vec<f64> {
-        let marginal = self.robust_score_counts(&count_numbers(numbers));
-        match &self.robust.ordered_blocks {
+    fn robust_score_numbers(
+        &self,
+        robust: &bank::Robust,
+        numbers: &[usize],
+        counts: &[f64],
+    ) -> Vec<f64> {
+        let marginal = self.robust_score_counts(robust, counts);
+        match &robust.ordered_blocks {
             Some(ob) if ob.weight != 0.0 => {
                 let ordered = self.ordered_block_scores(ob, numbers);
                 marginal
@@ -342,11 +368,7 @@ impl Bank {
         clippy::cast_sign_loss
     )]
     pub fn analyze(&self, outputs: &[Output<'_>]) -> (Vec<Diagnostic>, Option<Analysis>) {
-        struct Scored {
-            counts: Vec<f64>,
-            scores: Vec<f64>,
-        }
-        let mut valid = Vec::new();
+        let mut valid: Vec<(Vec<usize>, Vec<f64>)> = Vec::new();
         let mut diagnostics = Vec::with_capacity(outputs.len());
         for (index, output) in outputs.iter().enumerate() {
             let numbers = parse_numbers(output.text);
@@ -364,19 +386,35 @@ impl Bank {
                 accepted,
             });
             if accepted {
-                valid.push(Scored {
-                    counts: count_numbers(&numbers),
-                    scores: self.robust_score_numbers(&numbers),
-                });
+                let counts = count_numbers(&numbers);
+                valid.push((numbers, counts));
             }
         }
         if valid.is_empty() {
             return (diagnostics, None);
         }
 
+        let analysis = match &self.engine {
+            bank::Engine::V6(v6) => v6_score::analyze_v6(self, v6, &valid, &diagnostics),
+            bank::Engine::Legacy(robust) => self.analyze_legacy(robust, &valid, &diagnostics),
+        };
+        (diagnostics, Some(analysis))
+    }
+
+    fn analyze_legacy(
+        &self,
+        robust: &bank::Robust,
+        valid: &[(Vec<usize>, Vec<f64>)],
+        diagnostics: &[Diagnostic],
+    ) -> Analysis {
+        let scored: Vec<Vec<f64>> = valid
+            .iter()
+            .map(|(numbers, counts)| self.robust_score_numbers(robust, numbers, counts))
+            .collect();
+
         let models = self.models.len();
         let combined: Vec<f64> = (0..models)
-            .map(|m| mean(&valid.iter().map(|v| v.scores[m]).collect::<Vec<_>>()))
+            .map(|m| mean(&scored.iter().map(|s| s[m]).collect::<Vec<_>>()))
             .collect();
         let key = valid.len().min(3).to_string();
         let calibration = self.calibration[&key];
@@ -385,8 +423,8 @@ impl Bank {
 
         let mut pooled = vec![0.0; DIMENSION];
         for (i, slot) in pooled.iter_mut().enumerate() {
-            for v in &valid {
-                *slot += v.counts[i];
+            for (_, counts) in valid {
+                *slot += counts[i];
             }
         }
 
@@ -412,6 +450,7 @@ impl Bank {
                 model: model.id.clone(),
                 display_name: model.display_name.clone(),
                 probability: probabilities[i],
+                in_library_probability: None,
                 profile_similarity: js_similarity(&pooled, &model.counts),
                 score: combined[i],
                 family: family_of(model).to_owned(),
@@ -443,7 +482,8 @@ impl Bank {
                 .iter()
                 .position(|f| f == &r.family)
                 .unwrap_or(0);
-            r.conditional_probability = r.probability / family_probability[i];
+            let fp = family_probability[i];
+            r.conditional_probability = if fp > 0.0 { r.probability / fp } else { 0.0 };
         }
         let mut winning = 0;
         for i in 0..family_order.len() {
@@ -461,13 +501,21 @@ impl Bank {
             })
             .collect();
 
-        let analysis = Analysis {
+        Analysis {
             prediction: results[0].model.clone(),
             prediction_name: results[0].display_name.clone(),
             probability: results[0].probability,
+            in_library_probability: None,
+            decision: None,
+            accepted_model: None,
+            reject_reason: None,
+            reject_reason_zh: None,
+            unknown_probability: None,
+            rival_dominance_ratio: None,
+            unknown_dominance_ratio: None,
             used_outputs: valid.len(),
             results,
-            diagnostics: diagnostics.clone(),
+            diagnostics: diagnostics.to_vec(),
             calibration: CalibrationInfo {
                 queries: key,
                 beta: calibration.beta,
@@ -477,7 +525,6 @@ impl Bank {
             family_prediction_name: family_names[winning].clone(),
             family_probability: family_probability[winning],
             family_probabilities,
-        };
-        (diagnostics, Some(analysis))
+        }
     }
 }

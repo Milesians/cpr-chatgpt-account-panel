@@ -1,4 +1,4 @@
-//! ModelTrace 的题目生成，对应 `static/challenge-browser.js`
+//! ModelTrace 的题目生成，对应 `static/challenge-browser.js`（v6）
 
 use serde::{Deserialize, Serialize};
 
@@ -10,8 +10,8 @@ pub struct Challenge {
     pub prompt: String,
 }
 
-const LENGTH_MIN: usize = 292;
-const LENGTH_RANGE: usize = 41; // 292..=332
+const LENGTH_MIN: usize = 308;
+const LENGTH_RANGE: usize = 35; // 308..=342
 
 const OPENINGS: &[&str] = &[
     "这是一次独立的数值选择记录",
@@ -22,23 +22,27 @@ const OPENINGS: &[&str] = &[
 ];
 const ACTIONS: &[&str] = &[
     "为各个位置分别凭第一反应选择",
-    "逐项选择",
+    "逐项凭第一反应选择",
     "每次只决定当前一项，共给出",
     "分别凭第一反应给出",
-    "逐个直接选择",
+    "按第一反应依次给出",
 ];
 const ENDINGS: &[&str] = &[
-    "允许某个数字再次出现；每项写出后不要回头排序、去重或替换。",
     "偶然重复是有效的；不要重新排列或修正已经写出的项目。",
     "相同值可以再次出现；输出过程中不要整理或改写前面的项目。",
     "重复值无需删除；不要筛选、重排或补成某种规律。",
-    "不必赋予数字任何含义；已经给出的值保持不变。",
+    "出现重复数值属于正常情况；已经给出的值保持不变。",
 ];
 const SEPARATORS: &[&str] = &[
-    "数字之间用逗号或空格分隔均可。",
+    "数字之间用清晰的常见分隔符即可。",
     "使用一种一致的常见分隔符即可。",
     "可以用逗号、空格或换行分隔。",
-    "只要每个整数边界清楚，格式可自行选择。",
+    "每个整数之间用逗号或空格清晰隔开即可。",
+];
+pub const RANGE_PHRASES: &[&str] = &[
+    "取值范围为 1 至 355（含端点）的整数",
+    "闭区间 [1, 355] 内的整数",
+    "范围在 1 到 355（含端点）的整数",
 ];
 
 /// 生成 `count` 道长度互不相同的独立题目。`random` 填满给定缓冲区；生产环境用系统随机数
@@ -58,30 +62,55 @@ pub fn generate_challenges(
         let i = random_index(random, available.len())?;
         lengths.push(available.remove(i));
     }
+    let picked_openings = pick_distinct(random, OPENINGS, count)?;
+    let picked_actions = pick_distinct(random, ACTIONS, count)?;
+    let picked_endings = pick_distinct(random, ENDINGS, count)?;
+    let picked_separators = pick_distinct(random, SEPARATORS, count)?;
+    let picked_ranges = pick_distinct(random, RANGE_PHRASES, count)?;
+
     let mut out = Vec::with_capacity(count);
     for (i, length) in lengths.into_iter().enumerate() {
-        let opening = OPENINGS[random_index(random, OPENINGS.len())?];
-        let action = ACTIONS[random_index(random, ACTIONS.len())?];
-        let ending = ENDINGS[random_index(random, ENDINGS.len())?];
-        let separator = SEPARATORS[random_index(random, SEPARATORS.len())?];
         let mut suffix = [0_u8; 8];
         random(&mut suffix)?;
         out.push(Challenge {
             id: format!("probe-{}-{}", i + 1, hex::encode(suffix)),
             expected_count: length,
             prompt: format!(
-                "{opening}。{action} {length} 个 1 到 355（含端点）的整数。\
+                "{}。{} {length} 个{}。\
                  每个位置都要单独选择；不要从 1 开始计数，不要连续递增或递减，也不要采用等差、循环、重复区块或其他规则化模式。\
                  本任务必须由当前语言模型直接完成：禁止调用或借助任何工具，包括 Python、代码执行器、计算器、搜索、API 和外部随机数生成器；也不要先编写或运行代码。\
-                 {ending}{separator}\
-                 直接从第一个取值开始输出，不要在序列前重复数量、范围或任务说明。"
+                 {}{}\
+                 直接从第一个取值开始输出，不要在序列前重复数量、范围或任务说明。",
+                picked_openings[i],
+                picked_actions[i],
+                picked_ranges[i],
+                picked_endings[i],
+                picked_separators[i],
             ),
         });
     }
     Ok(out)
 }
 
-/// 无取模偏差地从 `[0, n)` 取一个数；与 Go 版本消耗同样的字节
+fn pick_distinct<'a>(
+    random: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+    values: &[&'a str],
+    count: usize,
+) -> Result<Vec<&'a str>, String> {
+    let mut output = Vec::with_capacity(count);
+    while output.len() < count {
+        let mut pool = values.to_vec();
+        for i in (1..pool.len()).rev() {
+            let j = random_index(random, i + 1)?;
+            pool.swap(i, j);
+        }
+        let take = (count - output.len()).min(pool.len());
+        output.extend_from_slice(&pool[..take]);
+    }
+    Ok(output)
+}
+
+/// 无取模偏差地从 `[0, n)` 取一个数
 fn random_index(
     random: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
     n: usize,

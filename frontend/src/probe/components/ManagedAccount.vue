@@ -109,7 +109,7 @@ onUnmounted(() => {
       </ZButton>
       <div class="min-w-0 flex-1">
         <div class="flex min-w-0 items-center gap-1.5">
-          <h1 class="m-0 truncate text-lg font-semibold text-cp-text" :title="displayIdentity">{{ displayIdentity }}</h1>
+          <h1 class="m-0 truncate text-lg font-semibold text-z-text" :title="displayIdentity">{{ displayIdentity }}</h1>
           <button
             type="button"
             class="icon-ghost-btn"
@@ -117,13 +117,13 @@ onUnmounted(() => {
             :title="copiedIdentity ? '已复制' : '复制邮箱'"
             @click="copyIdentity"
           >
-            <Check v-if="copiedIdentity" :size="14" class="text-cp-success" aria-hidden="true" />
+            <Check v-if="copiedIdentity" :size="14" class="text-z-success" aria-hidden="true" />
             <Copy v-else :size="14" aria-hidden="true" />
           </button>
         </div>
-        <p class="m-0 mt-0.5 flex flex-wrap items-center gap-2 text-cp-xs text-cp-text-tertiary">
+        <p class="m-0 mt-0.5 flex flex-wrap items-center gap-2 text-z-xs text-z-text-tertiary">
           <span v-if="summary?.plan_type" class="account-plan">{{ formatPlanName(summary.plan_type) }}</span>
-          <span v-if="summary && !summary.enabled" class="text-cp-warning-text">已停用</span>
+          <span v-if="summary && !summary.enabled" class="text-z-warning-text">已停用</span>
           <span v-if="summary?.email && summary.name !== summary.email">{{ summary.name }}</span>
         </p>
       </div>

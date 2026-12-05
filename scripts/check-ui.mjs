@@ -7,7 +7,7 @@ import http from 'node:http'
 import { dirname, extname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
-import { resolveTheme } from '../frontend/node_modules/@codex-proxy/ui/dist/theme/index.js'
+import { createTheme, createThemeVars } from '../frontend/node_modules/@codex-proxy/ui/dist/theme/index.js'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const distDir = join(root, 'frontend/dist')
@@ -16,8 +16,8 @@ const chromeBin = process.env.CHROME_BIN
   || '/home/huangtao/.cache/ms-playwright/chromium_headless_shell-1243/chrome-headless-shell-linux64/chrome-headless-shell'
 
 const themes = Object.fromEntries(['light', 'dark'].map(mode => [mode, {
-  ...resolveTheme(mode, 'relay-blue', '#3b82f6').tokens,
-  '--cp-font-family': 'system-ui,sans-serif',
+  ...createThemeVars(createTheme({ scheme: mode, colorId: 'relay-blue', primaryColor: '#3b82f6' }).tokens),
+  '--z-font-family': 'system-ui,sans-serif',
 }]))
 
 const now = Date.UTC(2026, 10, 6, 8, 0, 0)
@@ -351,6 +351,7 @@ const mockLoginAccounts = [
     hasTotp: false,
     lastLoginAtMs: now - 5 * dayMs,
     lastError: null,
+    autoLoginEnabled: false,
     pendingOauth: null,
   },
   {
@@ -364,6 +365,7 @@ const mockLoginAccounts = [
     hasTotp: true,
     lastLoginAtMs: now - 8 * dayMs,
     lastError: null,
+    autoLoginEnabled: false,
     pendingOauth: null,
   },
   {
@@ -381,6 +383,7 @@ const mockLoginAccounts = [
       message: '遇到 Cloudflare 浏览器验证拦截，请使用浏览器手动登录',
       atMs: now - 1800_000,
     },
+    autoLoginEnabled: false,
     pendingOauth: null,
   },
 ]
@@ -482,7 +485,7 @@ window.__setHostTheme = (name) => {
   for (const [k, v] of Object.entries(payload)) {
     root.style.setProperty(k, v);
   }
-  document.body.style.background = 'var(--cp-color-bg-layout, var(--cp-color-bg-container))';
+  document.body.style.background = 'var(--z-color-bg-layout, var(--z-color-bg-container))';
   window.dispatchEvent(new CustomEvent('codex-proxy-themechange', { detail: { theme: name } }));
 };
 function __reply(data, status = 200) {
@@ -500,6 +503,19 @@ window.codexProxyPlugin = {
     const query = Object.fromEntries(new URLSearchParams(input.query || ''));
     const payload = input.body ? JSON.parse(input.body) : {};
     if (fn === 'api/accounts') return __reply(__MOCK__.accounts);
+    if (fn === 'api/probe/schedules/batch') {
+      (window.__BATCH_SCHEDULE__ ||= []).push(payload);
+      const ids = payload.account_ids || [];
+      for (const acct of __MOCK__.probe.overview.accounts) {
+        if (!ids.includes(acct.id)) continue;
+        const sched = acct.schedule?.[payload.method];
+        if (!sched) continue;
+        if (typeof payload.enabled === 'boolean') sched.enabled = payload.enabled;
+        if (payload.model) sched.model = payload.model;
+        if (typeof payload.interval_minutes === 'number') sched.interval_minutes = payload.interval_minutes;
+      }
+      return __reply({ updated: ids.length });
+    }
     if (fn.startsWith('api/probe/') && __MOCK__.probe[fn.slice('api/probe/'.length)])
       return __reply(__MOCK__.probe[fn.slice('api/probe/'.length)]);
     if (fn === 'api/usage') return __reply(__MOCK__.usage);
@@ -526,6 +542,47 @@ window.codexProxyPlugin = {
       const found = __MOCK__.loginOverview.accounts.find(a => a.accountId === payload.accountId);
       found.autoLoginEnabled = payload.enabled;
       return __reply({ ok: true, account: found });
+    }
+    if (fn === 'api/login/auto-login/batch') {
+      (window.__BATCH_AUTO_LOGIN__ ||= []).push(payload);
+      const ids = payload.accountIds || [];
+      const enabled = Boolean(payload.enabled);
+      let changed = 0;
+      let unchanged = 0;
+      const skippedAccountIds = [];
+      for (const id of ids) {
+        const found = __MOCK__.loginOverview.accounts.find(a => a.accountId === id);
+        if (!found) continue;
+        if (enabled) {
+          if (!found.hasPassword) {
+            skippedAccountIds.push(id);
+            continue;
+          }
+          if (found.autoLoginEnabled) {
+            unchanged += 1;
+          } else {
+            found.autoLoginEnabled = true;
+            changed += 1;
+          }
+        } else {
+          if (!found.autoLoginEnabled) {
+            unchanged += 1;
+          } else {
+            found.autoLoginEnabled = false;
+            changed += 1;
+          }
+        }
+      }
+      return __reply({
+        ok: true,
+        enabled,
+        updated: changed + unchanged,
+        changed,
+        unchanged,
+        skipped: skippedAccountIds.length,
+        skippedNoPassword: skippedAccountIds.length,
+        skippedAccountIds,
+      });
     }
     if (fn === 'api/login/paste') return __reply(__MOCK__.pastePreview);
     if (fn === 'api/login/proxies') return __reply({ proxies: [
@@ -854,6 +911,91 @@ try {
   assert.equal(reloginRetried.state, 'done', '弹窗内点重试应重新执行并成功')
   assert.match(reloginRetried.text, /新令牌已写回 CPR/)
   assert.equal(reloginRetried.closed, true, '完成后应可正常关闭免输重登弹窗')
+
+  // 验证统一「批量设置」弹窗：全选 4 个账号（3 个有密码、1 个无密码），同时开启自动重登与自动测票
+  const batchDialogState = await evaluate(`
+    document.querySelector('.probe-monitor-head input[type="checkbox"]').click();
+    await new Promise(r => setTimeout(r, 80));
+    const batchBtn = [...document.querySelectorAll('.probe-selection-bar button')].find(b => b.textContent.trim() === '批量设置');
+    batchBtn.click();
+    await new Promise(r => setTimeout(r, 150));
+    const dlg = [...document.querySelectorAll('[role="dialog"]')].find(el => !el.closest('[inert]') && el.textContent.includes('批量设置'));
+    const applyBtn = [...dlg.querySelectorAll('button')].find(b => b.textContent.includes('应用到 4 个账号'));
+    const initialDisabled = applyBtn.disabled;
+    const autoGroup = dlg.querySelector('[role="radiogroup"][aria-label="批量自动重登开关"]');
+    const probeGroup = dlg.querySelector('[role="radiogroup"][aria-label="批量自动探测开关"]');
+    [...autoGroup.querySelectorAll('[role="radio"]')].find(b => b.textContent.trim() === '开启').click();
+    await new Promise(r => setTimeout(r, 80));
+    const afterAutoClick = {
+      text: dlg.innerText,
+      applyDisabled: applyBtn.disabled,
+    };
+    [...probeGroup.querySelectorAll('[role="radio"]')].find(b => b.textContent.trim() === '开启').click();
+    await new Promise(r => setTimeout(r, 80));
+    return {
+      open: Boolean(dlg),
+      hasSections: dlg.innerText.includes('自动重登') && dlg.innerText.includes('自动测票'),
+      initialDisabled,
+      afterAutoClick,
+      hasBothDirtyBadges: dlg.querySelectorAll('.batch-dirty-badge').length === 2,
+    };
+  `)
+  assert.equal(batchDialogState.open, true, '点击批量设置应打开弹窗')
+  assert.equal(batchDialogState.hasSections, true, '批量设置弹窗应同时包含自动重登和自动测票分区')
+  assert.equal(batchDialogState.initialDisabled, true, '未选择任何修改时提交按钮应禁用')
+  assert.match(batchDialogState.afterAutoClick.text, /将跳过 1 个未存密码的账号，为其余 3 个账号开启自动重登/)
+  assert.equal(batchDialogState.afterAutoClick.applyDisabled, false, '选择开启自动重登后应可提交')
+  assert.equal(batchDialogState.hasBothDirtyBadges, true, '两个分区修改后应显示已修改徽章')
+
+  await capture('18-batch-settings-light', 1440, 900, 'light')
+  await capture('19-batch-settings-dark', 1440, 900, 'dark')
+  await capture('20-batch-settings-390px', 390, 844, 'light')
+  await assertNoClippedButtons('390px 批量设置弹窗')
+  await setViewport(1440, 900, 'light')
+
+  const batchApplied = await evaluate(`
+    const dlg = [...document.querySelectorAll('[role="dialog"]')].find(el => !el.closest('[inert]') && el.textContent.includes('批量设置'));
+    const applyBtn = [...dlg.querySelectorAll('button')].find(b => b.textContent.includes('应用到 4 个账号'));
+    applyBtn.click();
+    await new Promise(r => setTimeout(r, 200));
+    const stillOpen = [...document.querySelectorAll('[role="dialog"]')].some(el => !el.closest('[inert]') && el.textContent.includes('批量设置'));
+    const notice = document.querySelector('.probe-banner-ok')?.innerText || '';
+    const codexText = document.querySelector('[data-account="acc-codex"]')?.innerText || '';
+    const expiredText = document.querySelector('[data-account="acc-expired"]')?.innerText || '';
+    const workText = document.querySelector('[data-account="acc-work"]')?.innerText || '';
+    return { stillOpen, notice, codexText, expiredText, workText };
+  `)
+  assert.equal(batchApplied.stillOpen, false, '提交批量设置后弹窗应关闭')
+  assert.match(batchApplied.notice, /已为 3 个账号开启自动重登（跳过 1 个未存密码的账号）；已更新 4 个账号的测票配置/)
+  assert.match(batchApplied.codexText, /自动重登/)
+  assert.doesNotMatch(batchApplied.expiredText, /自动重登/)
+  assert.match(batchApplied.workText, /每 60 分钟/)
+
+  // 再验证单独勾选 acc-codex 批量关闭自动重登（保留 acc-work 为开启，避免影响后续详情页测试）
+  const batchDisabled = await evaluate(`
+    [...document.querySelectorAll('.probe-selection-bar button')].find(b => b.textContent.trim() === '清空').click();
+    await new Promise(r => setTimeout(r, 60));
+    document.querySelector('[data-account="acc-codex"] input[type="checkbox"]').click();
+    await new Promise(r => setTimeout(r, 80));
+    [...document.querySelectorAll('.probe-selection-bar button')].find(b => b.textContent.trim() === '批量设置').click();
+    await new Promise(r => setTimeout(r, 150));
+    const dlg = [...document.querySelectorAll('[role="dialog"]')].find(el => !el.closest('[inert]') && el.textContent.includes('批量设置'));
+    const autoGroup = dlg.querySelector('[role="radiogroup"][aria-label="批量自动重登开关"]');
+    [...autoGroup.querySelectorAll('[role="radio"]')].find(b => b.textContent.trim() === '关闭').click();
+    await new Promise(r => setTimeout(r, 80));
+    [...dlg.querySelectorAll('button')].find(b => b.textContent.includes('应用到 1 个账号')).click();
+    await new Promise(r => setTimeout(r, 200));
+    [...document.querySelectorAll('.probe-selection-bar button')].find(b => b.textContent.trim() === '清空')?.click();
+    await new Promise(r => setTimeout(r, 60));
+    return {
+      notice: document.querySelector('.probe-banner-ok')?.innerText || '',
+      codexText: document.querySelector('[data-account="acc-codex"]')?.innerText || '',
+      workText: document.querySelector('[data-account="acc-work"]')?.innerText || '',
+    };
+  `)
+  assert.match(batchDisabled.notice, /已为 1 个账号关闭自动重登/)
+  assert.doesNotMatch(batchDisabled.codexText, /自动重登/)
+  assert.match(batchDisabled.workText, /自动重登/)
 
   const probeDetail = await evaluate(`
     const row = document.querySelector('[data-account="acc-work"]');

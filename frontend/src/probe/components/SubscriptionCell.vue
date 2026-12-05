@@ -70,5 +70,5 @@ const title = computed(() => {
     <span v-if="status && status !== 'past_due' && !payment?.grace_ends_at_ms && issue" class="subscription-error">{{ issue === 'failed' ? '最近扣款失败' : '账单待支付' }}</span>
     <span v-if="error" class="subscription-error">查询失败{{ payment ? ' · 保留上次结果' : '' }}</span>
   </button>
-  <span v-else class="subscription-cell text-cp-text-tertiary">{{ reading ? '载入中…' : '订阅未载入' }}</span>
+  <span v-else class="subscription-cell text-z-text-tertiary">{{ reading ? '载入中…' : '订阅未载入' }}</span>
 </template>

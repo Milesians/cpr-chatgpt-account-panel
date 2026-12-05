@@ -1,7 +1,7 @@
 {
   "name": "cpr-chatgpt-account-panel-frontend",
   "type": "module",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "private": true,
   "packageManager": "pnpm@12.6.0",
   "engines": {
@@ -14,7 +14,7 @@
     "test": "TZ=America/Los_Angeles node --experimental-strip-types --test tests/*.test.ts"
   },
   "dependencies": {
-    "@codex-proxy/ui": "github:zyycn/codex-proxy-ui#v0.7.0",
+    "@codex-proxy/ui": "github:zyycn/codex-proxy-ui#v0.14.0",
     "@lucide/vue": "^1.47.0",
     "vue": "^3.5.42"
   },

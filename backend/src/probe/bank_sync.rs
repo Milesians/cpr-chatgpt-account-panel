@@ -2,7 +2,7 @@
 //!
 //! 只同步数据文件 `static/data/unified_bank.json`；评分算法是移植的，上游改了库格式时
 //! 校验会失败，继续用手上的那份并显示原因。指纹库只在内存里（单条私有状态最大
-//! 256 KiB，放不下 900 KiB 的库），插件重启后先用内置的，下一轮维护再同步。
+//! 256 KiB，放不下数 MiB 的库），插件重启后先用内置的，下一轮维护再同步。
 
 use std::sync::{Arc, Mutex};
 
@@ -15,7 +15,7 @@ use crate::probe::verdict::one_line;
 
 const REPOSITORY: &str = "xqy2006/ModelTrace";
 const PATH: &str = "static/data/unified_bank.json";
-const MAX_BANK_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BANK_BYTES: usize = 16 * 1024 * 1024;
 const USER_AGENT: &str = "cpr-account-probe";
 
 /// 当前在用的指纹库

@@ -46,11 +46,11 @@ const activeRow = computed(() =>
     <!-- 顶部图例与单位 -->
     <div class="trend-head">
       <div class="flex flex-wrap items-center gap-3" aria-label="图例">
-        <span class="font-semibold text-cp-text">每日用量明细</span>
+        <span class="font-semibold text-z-text">每日用量明细</span>
         <span
           v-for="s in present"
           :key="s"
-          class="legend-item text-cp-text-secondary"
+          class="legend-item text-z-text-secondary"
         >
           <i class="swatch" :style="{ background: slotColour(s) }" />
           {{ slotLabel(s) }}
@@ -63,7 +63,7 @@ const activeRow = computed(() =>
     <!-- 悬停/选中日的 상세摘要条 (turnstate TrendChart 风格) -->
     <div class="trend-summary" aria-live="polite">
       <template v-if="activeRow">
-        <strong class="text-cp-text">{{ activeRow.date }}</strong>
+        <strong class="text-z-text">{{ activeRow.date }}</strong>
         <span class="muted">总计 {{ compact(activeRow.total) }}</span>
         <span
           v-if="activeRow.workShare > 0"
@@ -74,11 +74,11 @@ const activeRow = computed(() =>
         <span
           v-for="p in activeRow.parts"
           :key="p.slot"
-          class="legend-item text-cp-text-secondary"
+          class="legend-item text-z-text-secondary"
         >
           <i class="swatch" :style="{ background: slotColour(p.slot) }" />
           {{ slotLabel(p.slot) }}
-          <strong class="text-cp-text">{{ compact(p.value) }}</strong>
+          <strong class="text-z-text">{{ compact(p.value) }}</strong>
         </span>
         <span v-if="!activeRow.parts.length" class="muted">当日无用量</span>
       </template>

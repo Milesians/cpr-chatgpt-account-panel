@@ -57,14 +57,14 @@ const ticks = computed(() => {
 <template>
   <figure class="probe-trend-chart">
     <figcaption class="probe-trend-head">
-      <span class="text-cp-xs text-cp-text-tertiary">最近 {{ days.length }} 天</span>
+      <span class="text-z-xs text-z-text-tertiary">最近 {{ days.length }} 天</span>
       <span v-if="summary" class="probe-trend-summary" aria-live="polite">
         <strong>{{ summary.label }}</strong>
         <template v-if="summary.items.length">
           <span v-for="c in summary.items" :key="c.label" class="count-chip"><i class="probe-state-dot" :data-state="c.state" />{{ c.label }} {{ c.count }}</span>
-          <span v-if="summary.rate" class="text-cp-text-secondary">正常率 {{ summary.rate }}</span>
+          <span v-if="summary.rate" class="text-z-text-secondary">正常率 {{ summary.rate }}</span>
         </template>
-        <span v-else class="text-cp-text-tertiary">没有探测</span>
+        <span v-else class="text-z-text-tertiary">没有探测</span>
       </span>
     </figcaption>
     <svg :viewBox="`0 0 600 ${height}`" preserveAspectRatio="none" role="img" :aria-label="`最近 ${days.length} 天每天的探测结果`">

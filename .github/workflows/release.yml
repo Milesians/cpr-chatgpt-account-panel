@@ -75,7 +75,7 @@ jobs:
           "$RUNNER_TEMP/zig/bin/pip" install --disable-pip-version-check ziglang==0.15.2 cargo-zigbuild==0.23.4
           echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
       - name: Install pinned package tool
-        run: cargo install --locked --git https://github.com/zyycn/codex-proxy-rs.git --rev c622f085748f812936a7371fcc85d1621fa72ca8 codex-proxy-plugin-cli --root .tools
+        run: cargo install --locked --git https://github.com/zyycn/codex-proxy-rs.git --rev 95c35d0a6733593d1bc2fe735454d4b46776466d codex-proxy-plugin-cli --root .tools
       - name: Build installable package
         env:
           REQUIRE_GLIBC_FLOOR: '1'

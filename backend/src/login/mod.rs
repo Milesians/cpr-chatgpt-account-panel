@@ -9,9 +9,11 @@ pub mod paste;
 pub mod sentinel;
 pub mod totp;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use futures::{StreamExt, TryStreamExt, stream};
 
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
@@ -45,6 +47,8 @@ pub const PREFIX: &str = "api/login/";
 /// 私有状态命名空间（在 `plugin.json` 的 `state` 中声明）
 pub const STATE_NAMESPACE: &str = "login";
 const OAUTH_SESSION_TTL_MS: i64 = 15 * 60 * 1000;
+const MAX_BATCH_ACCOUNTS: usize = 200;
+const BATCH_AUTO_LOGIN_CONCURRENCY: usize = 8;
 
 /// 登录模块的进程内状态
 pub struct Login {
@@ -295,6 +299,7 @@ pub fn routes() -> Vec<ManagementRoute> {
         api::route("GET", "api/login/proxies"),
         api::route("POST", "api/login/credentials"),
         api::route("POST", "api/login/auto-login"),
+        api::route("POST", "api/login/auto-login/batch"),
         api::route("POST", "api/login/run"),
         api::route("POST", "api/login/oauth/start"),
         api::route("POST", "api/login/oauth/complete"),
@@ -322,6 +327,10 @@ pub async fn handle(login: &Login, call: &TypedCall<ManagementRequest>) -> Resul
         ("POST", "api/login/auto-login") => {
             let body: AutoLoginConfigRequest = api::decode(call)?;
             handle_auto_login_config(login, host, body).await
+        }
+        ("POST", "api/login/auto-login/batch") => {
+            let body: BatchAutoLoginConfigRequest = api::decode(call)?;
+            handle_batch_auto_login_config(host, body).await
         }
         ("POST", "api/login/run") => {
             let body: RunLoginRequest = api::decode(call)?;
@@ -514,6 +523,132 @@ async fn handle_auto_login_config(
     .map_err(ApiError::invalid)?;
     let status = build_account_status(login, &acct, &rec, now_ms());
     Ok(json!({ "ok": true, "account": status }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BatchAutoLoginConfigRequest {
+    account_ids: Vec<String>,
+    enabled: bool,
+}
+
+enum BatchAutoLoginOutcome {
+    Changed,
+    Unchanged,
+    SkippedNoPassword,
+}
+
+/// 批量修改单个账号的自动重登开关；无须改动或缺少密码时不写盘。
+async fn apply_auto_login_setting(
+    host: &HostClient,
+    account_id: &str,
+    enabled: bool,
+) -> Result<BatchAutoLoginOutcome, PluginFault> {
+    for _ in 0..5 {
+        let (mut rec, version) = load_record(host, account_id).await?;
+        if enabled {
+            if rec.password.as_ref().is_none_or(String::is_empty) {
+                return Ok(BatchAutoLoginOutcome::SkippedNoPassword);
+            }
+            if rec.auto_login_enabled {
+                return Ok(BatchAutoLoginOutcome::Unchanged);
+            }
+            rec.auto_login_enabled = true;
+            rec.auto_login_signal = None;
+            rec.auto_login_trigger_key = None;
+        } else {
+            if !rec.auto_login_enabled {
+                return Ok(BatchAutoLoginOutcome::Unchanged);
+            }
+            rec.auto_login_enabled = false;
+        }
+        let value = serde_json::to_value(&rec)
+            .map_err(|_| PluginFault::new(ErrorCode::Fault, "登录记录编码失败"))?;
+        match host::state_put(host, STATE_NAMESPACE, account_id, value, version).await {
+            Ok(_) => return Ok(BatchAutoLoginOutcome::Changed),
+            Err(error) if error.code == ErrorCode::Conflict => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(PluginFault::new(
+        ErrorCode::Conflict,
+        "登录记录被同时修改，请重试",
+    ))
+}
+
+async fn handle_batch_auto_login_config(
+    host: &HostClient,
+    req: BatchAutoLoginConfigRequest,
+) -> Result<Value, ApiError> {
+    if req.account_ids.is_empty() || req.account_ids.len() > MAX_BATCH_ACCOUNTS {
+        return Err(ApiError::invalid("每次请选择 1 到 200 个账号"));
+    }
+    let ids: BTreeSet<&str> = req.account_ids.iter().map(String::as_str).collect();
+    if ids.len() != req.account_ids.len()
+        || ids
+            .iter()
+            .any(|id| id.is_empty() || id.len() > 256 || id.trim() != *id)
+    {
+        return Err(ApiError::invalid("账号列表无效或有重复"));
+    }
+
+    let accounts = host::openai_accounts(host).await?;
+    if ids.iter().any(|id| {
+        !accounts
+            .iter()
+            .any(|acct| acct.account_id == *id && supported(acct))
+    }) {
+        return Err(ApiError::invalid(
+            "所选账号已不存在或不支持自动重登，请刷新列表",
+        ));
+    }
+
+    let outcomes: Vec<(String, BatchAutoLoginOutcome)> = stream::iter(req.account_ids)
+        .map(|account_id| async move {
+            let outcome = apply_auto_login_setting(host, &account_id, req.enabled).await?;
+            Ok::<_, PluginFault>((account_id, outcome))
+        })
+        .buffered(BATCH_AUTO_LOGIN_CONCURRENCY)
+        .try_collect()
+        .await?;
+
+    let mut changed = 0_usize;
+    let mut unchanged = 0_usize;
+    let mut skipped_account_ids = Vec::new();
+    for (account_id, outcome) in outcomes {
+        match outcome {
+            BatchAutoLoginOutcome::Changed => changed += 1,
+            BatchAutoLoginOutcome::Unchanged => unchanged += 1,
+            BatchAutoLoginOutcome::SkippedNoPassword => skipped_account_ids.push(account_id),
+        }
+    }
+    let updated = changed + unchanged;
+    let skipped = skipped_account_ids.len();
+
+    host::log(
+        host,
+        "batch_auto_login_updated",
+        LogLevel::Info,
+        json!({
+            "enabled": req.enabled,
+            "updated": updated,
+            "changed": changed,
+            "unchanged": unchanged,
+            "skipped": skipped,
+        }),
+    )
+    .await;
+
+    Ok(json!({
+        "ok": true,
+        "enabled": req.enabled,
+        "updated": updated,
+        "changed": changed,
+        "unchanged": unchanged,
+        "skipped": skipped,
+        "skippedNoPassword": skipped,
+        "skippedAccountIds": skipped_account_ids,
+    }))
 }
 
 #[derive(Deserialize, Default)]

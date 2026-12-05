@@ -61,6 +61,17 @@ export interface ImportAccountResponse {
   account?: AccountLoginStatus
 }
 
+export interface BatchAutoLoginResponse {
+  ok: boolean
+  enabled: boolean
+  updated: number
+  changed: number
+  unchanged: number
+  skipped: number
+  skippedNoPassword: number
+  skippedAccountIds: string[]
+}
+
 export const loginApi = {
   overview: () =>
     call<LoginStatusOverview>('GET', 'api/login/status'),
@@ -87,6 +98,12 @@ export const loginApi = {
   setAutoLogin: (accountId: string, enabled: boolean) =>
     call<{ ok: boolean, account: AccountLoginStatus }>('POST', 'api/login/auto-login', undefined, {
       accountId,
+      enabled,
+    }),
+
+  batchAutoLogin: (accountIds: string[], enabled: boolean) =>
+    call<BatchAutoLoginResponse>('POST', 'api/login/auto-login/batch', undefined, {
+      accountIds,
       enabled,
     }),
 

@@ -70,39 +70,39 @@ onBeforeUnmount(() => observer?.disconnect())
       </template>
       <div class="probe-tooltip">
         <div class="flex items-center justify-between gap-4">
-          <strong class="text-cp-text">{{ stateLabel[cellState(s.counts)] }}</strong>
-          <span class="text-cp-xs text-cp-text-tertiary">{{ total(s.counts) }} 次探测</span>
+          <strong class="text-z-text">{{ stateLabel[cellState(s.counts)] }}</strong>
+          <span class="text-z-xs text-z-text-tertiary">{{ total(s.counts) }} 次探测</span>
         </div>
-        <div class="text-cp-xs tabular-nums text-cp-text-secondary">
+        <div class="text-z-xs tabular-nums text-z-text-secondary">
           {{ dateTime(s.start_ms) }} — {{ dateTime(s.end_ms) }}
         </div>
-        <p v-if="!total(s.counts)" class="m-0 py-2 text-cp-sm text-cp-text-secondary">
+        <p v-if="!total(s.counts)" class="m-0 py-2 text-z-sm text-z-text-secondary">
           这段时间没有发起探测，不计入正常率。
         </p>
         <template v-else>
           <div class="count-chips">
             <span v-for="c in countItems(s.counts)" :key="c.label" class="count-chip"><i class="probe-state-dot" :data-state="c.state" />{{ c.label }} {{ c.count }}</span>
           </div>
-          <p v-if="pageError(s)" class="m-0 text-cp-xs text-cp-warning-text">{{ pageError(s) }}</p>
-          <p v-else-if="!page(s)" class="m-0 py-1 text-cp-xs text-cp-text-tertiary">正在读取记录…</p>
+          <p v-if="pageError(s)" class="m-0 text-z-xs text-z-warning-text">{{ pageError(s) }}</p>
+          <p v-else-if="!page(s)" class="m-0 py-1 text-z-xs text-z-text-tertiary">正在读取记录…</p>
           <template v-else>
             <div v-if="page(s)!.runs.length" class="mt-1 flex max-h-64 flex-col gap-1 overflow-y-auto">
               <button
                 v-for="run in page(s)!.runs" :key="run.id" type="button"
-                class="flex items-start gap-2.5 rounded-cp px-2 py-2 text-left hover:bg-cp-fill-quaternary disabled:cursor-default"
+                class="flex items-start gap-2.5 rounded-z px-2 py-2 text-left hover:bg-z-fill-quaternary disabled:cursor-default"
                 :disabled="!run.detail" @click="emit('open', run.id)"
               >
                 <span class="probe-state-dot mt-1" :data-state="run.status === 'running' ? 'running' : run.status === 'failed' ? 'failed' : run.level ?? 'unknown'" />
                 <span class="min-w-0 flex-1">
-                  <span class="flex flex-wrap items-center justify-between gap-x-4 text-cp-xs">
-                    <span class="text-cp-text">{{ run.model }}</span>
-                    <span class="text-cp-text-secondary">{{ hour(run.started_ms) }} · {{ statusLabel(run.status, run.level) }}</span>
+                  <span class="flex flex-wrap items-center justify-between gap-x-4 text-z-xs">
+                    <span class="text-z-text">{{ run.model }}</span>
+                    <span class="text-z-text-secondary">{{ hour(run.started_ms) }} · {{ statusLabel(run.status, run.level) }}</span>
                   </span>
-                  <span v-if="run.reason || run.status === 'running' || !run.level" class="mt-1 block text-cp-xs text-cp-text-tertiary">{{ run.reason || (run.status === 'running' ? '正在等待探测结果' : '没有可用的判定') }}</span>
+                  <span v-if="run.reason || run.status === 'running' || !run.level" class="mt-1 block text-z-xs text-z-text-tertiary">{{ run.reason || (run.status === 'running' ? '正在等待探测结果' : '没有可用的判定') }}</span>
                 </span>
               </button>
             </div>
-            <p v-if="!page(s)!.complete" class="m-0 text-cp-xs text-cp-text-tertiary">
+            <p v-if="!page(s)!.complete" class="m-0 text-z-xs text-z-text-tertiary">
               {{ page(s)!.runs.length ? '更早的部分' : '这段时间' }}只保留了各结果的次数（逐条记录保留最近 48 小时）。
             </p>
           </template>

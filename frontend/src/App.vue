@@ -6,7 +6,7 @@ import ProbeWorkspace from './probe/ProbeWorkspace.vue'
 
 <template>
   <ZConfigProvider :locale="zhHans">
-    <main class="panel-page font-sans text-cp-text">
+    <main class="panel-page font-sans text-z-text">
       <ProbeWorkspace />
     </main>
   </ZConfigProvider>

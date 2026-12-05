@@ -2,7 +2,7 @@
 
 [Codex Proxy RS](https://github.com/zyycn/codex-proxy-rs)（CPR）的插件：在 CPR 的“插件”导航里统一管理 OpenAI OAuth 账号，查看 **ChatGPT 官方用量**（重点看 **Work**）、**订阅与账单**、**登录设备**和**探测记录**，也可以导入或重新登录账号。
 
-插件 ID `milesians.cpr-chatgpt-account-panel`（发布者 `milesians`），要求 CPR `>=3.44.0, <4.0.0`（清单 v2、RPC v7、`management` v2；导入和重登要用 3.44.0 新增的 `host.http.proxy` 和 `host.proxies.list`）。SDK 和打包 CLI 都固定在 CPR 的 `v3.44.0`（`c622f085748f812936a7371fcc85d1621fa72ca8`）。
+插件 ID `milesians.cpr-chatgpt-account-panel`（发布者 `milesians`），要求 CPR `>=3.44.0, <4.0.0`（清单 v2、RPC v7、`management` v2；导入和重登要用 3.44.0 新增的 `host.http.proxy` 和 `host.proxies.list`）。SDK 和打包 CLI 都固定在 CPR 的 `v3.62.0`（`95c35d0a6733593d1bc2fe735454d4b46776466d`）。
 
 ## 怎么读
 
@@ -49,7 +49,7 @@
 ## 页面
 
 - **账号列表**：降智判定、测票时间条、正常率和订阅状态在同一行。探针默认收成细条，点时间格看记录；「展开探针」可以放大时间条。可切换 24 小时、7 天或 30 天，按降智、订阅异常、宽限期筛选，或按宽限期到期排序。
-- **查询订阅与批量操作**：「查询全部订阅」只查订阅；勾选账号后可批量探测、配置、查订阅、查账单、查用量或免输重登。订阅、账单和用量同时查最多 6 个账号；重登逐个执行，跳过不符合条件的账号。
+- **查询订阅与批量操作**：「查询全部订阅」只查订阅；勾选账号后可批量探测、批量设置（自动重登与自动测票）、查订阅、查账单、查用量或免输重登。订阅、账单和用量同时查最多 6 个账号；重登逐个执行，跳过不符合条件的账号。
 - **账号详情**：点账号看探测记录，点订阅状态看订阅与账单。同一个详情页可切换到官方用量（Work、每日 Token 和使用位置）或登录与设备。列表和详情都不展示额度窗口。
 
 ## 账号探测
@@ -90,7 +90,7 @@
   - 绑着启用的已保存代理：经管理接口 `GET /api/admin/accounts/detail` 读出代理 ID，按 ID 经 `host.http.proxy` 发，不带账号凭据版本，CPR 中途刷新令牌不会打断登录
   - 没绑代理、绑的代理已停用（CPR 这时直连）、用内联代理地址，或读不到绑定：经账号自己的 `host.http.account`
   - 停用的账号不能重登
-- **自动重登**：在账号详情单独开启，要求已经保存登录密码。CPR 标记凭据过期/失效、访问令牌到期，或探测/查询返回 401 时，后台任务用该账号已保存的密码与 2FA 自动登录一次；同一份失效凭据不会重复尝试。成功和失败都会进入 TG 持久通知队列，账号详情同时显示最近一次触发原因与结果。该功能要求打开「运行探测后台任务」；TG 结果通知还要求配置并打开「TG 状态通知」。
+- **自动重登**：可在账号详情单独开启，也可在账号列表勾选多个账号后通过「批量设置」统一开启或关闭（批量开启时会自动跳过未保存密码的账号）。要求已经保存登录密码；CPR 标记凭据过期/失效、访问令牌到期，或探测/查询返回 401 时，后台任务用该账号已保存的密码与 2FA 自动登录一次；同一份失效凭据不会重复尝试。成功和失败都会进入 TG 持久通知队列，账号详情同时显示最近一次触发原因与结果。该功能要求打开「运行探测后台任务」；TG 结果通知还要求配置并打开「TG 状态通知」。
 - **导入账号（直连或选代理）**：
   1. 粘贴文本后自动防抖预览（统计总行数、待新建、已在 CPR、跳过），为新账号选直连或 CPR 代理，点“导入 N 个”逐条执行。
   2. 代理列表经宿主的 `host.proxies.list` 读出，只有代理的 ID、名称和是否启用，没有地址和认证。停用的代理不能选。
@@ -128,7 +128,7 @@ cargo test --manifest-path backend/Cargo.toml
 ## 打包与安装
 
 ```bash
-cargo install --locked --git https://github.com/zyycn/codex-proxy-rs.git --rev c622f085748f812936a7371fcc85d1621fa72ca8 codex-proxy-plugin-cli --root .tools
+cargo install --locked --git https://github.com/zyycn/codex-proxy-rs.git --rev 95c35d0a6733593d1bc2fe735454d4b46776466d codex-proxy-plugin-cli --root .tools
 python3 -m venv .tools/zig && .tools/zig/bin/pip install ziglang==0.15.2 cargo-zigbuild==0.23.4
 export PATH="$PWD/.tools/zig/bin:$PATH"   # cargo-zigbuild 经这个环境的 python 找到 Zig
 bash scripts/package            # 默认本机平台；也可传 aarch64-unknown-linux-gnu 等

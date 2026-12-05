@@ -586,7 +586,13 @@ async fn models(app: &Probe, host: &HostClient) -> Result<Value, ApiError> {
             .map(|r| r.models),
         Err(_) => None,
     };
-    Ok(json!({"bank": bank, "cpr": cpr, "aliases": {"gpt-6.1-sol": "gpt-6-astra"}}))
+    let aliases: serde_json::Map<String, Value> = current
+        .bank
+        .active_aliases()
+        .into_iter()
+        .map(|(alias, target)| (alias.to_owned(), Value::String(target.to_owned())))
+        .collect();
+    Ok(json!({"bank": bank, "cpr": cpr, "aliases": Value::Object(aliases)}))
 }
 
 #[derive(Deserialize)]
@@ -631,13 +637,17 @@ async fn plan(app: &Probe, host: &HostClient, req: ProbeRequest) -> Result<Value
                 "count": format!("1 次拿票 + 最多 {} 次带回", crate::probe::turnstate::ECHO_ATTEMPTS),
             })
         }
-        Method::Modeltrace => json!({
-            "path": "经 CPR 自己的模型链（指定这个账号），用插件设置里配置的 Client Key，计入它的用量",
-            "body": {"model": req.model, "input": "‹一道“选 N 个 1 到 355 的整数”的题›", "store": false},
-            "count": format!("{} 道题，依次发送", crate::probe::modeltrace::CHALLENGE_COUNT),
-            "fingerprint": crate::probe::fingerprint::fingerprint_of(&req.model),
-            "in_bank": app.runner.bank.current().bank.has_model(crate::probe::fingerprint::fingerprint_of(&req.model)),
-        }),
+        Method::Modeltrace => {
+            let current = app.runner.bank.current();
+            let resolved = current.bank.resolve_model(&req.model);
+            json!({
+                "path": "经 CPR 自己的模型链（指定这个账号），用插件设置里配置的 Client Key，计入它的用量",
+                "body": {"model": req.model, "input": "‹一道“选 N 个 1 到 355 的整数”的题›", "store": false},
+                "count": format!("{} 道题，依次发送", crate::probe::modeltrace::CHALLENGE_COUNT),
+                "fingerprint": resolved,
+                "in_bank": current.bank.has_model(resolved),
+            })
+        }
     };
     Ok(json!({"blockers": blockers, "request": request}))
 }

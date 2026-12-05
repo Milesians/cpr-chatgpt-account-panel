@@ -232,6 +232,11 @@ export interface Run {
     prediction_name?: string
     probability: number
     probability_of_probed: number
+    decision?: 'accept' | 'reject'
+    reject_reason?: string
+    reject_reason_zh?: string
+    unknown_probability?: number
+    in_library_probability?: number
     candidates: Candidate[]
   }
   progress?: { answered: number, total: number }

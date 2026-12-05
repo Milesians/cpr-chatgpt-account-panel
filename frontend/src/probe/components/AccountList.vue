@@ -269,7 +269,7 @@ function schedule(a: OverviewAccount) {
           <span class="probe-verdict-pill" :data-state="stateOf(a)"><i class="probe-state-dot" :data-state="stateOf(a)" />{{ verdictText(a) }}</span>
           <span v-if="pendingText(a)" class="pending-change" :title="`连续 3 次同类结果才改变当前判定，已 ${pendingChange(a)!.streak} 次`">{{ pendingText(a) }}</span>
           <span v-if="a.supported && !a.enabled">已停用</span>
-          <span v-else-if="a.supported && probeById.has(a.id)" class="text-cp-text-tertiary">{{ lastProbe(a) ? `${lastProbe(a)}探测` : '还没探测' }} · {{ schedule(a) }}</span>
+          <span v-else-if="a.supported && probeById.has(a.id)" class="text-z-text-tertiary">{{ lastProbe(a) ? `${lastProbe(a)}探测` : '还没探测' }} · {{ schedule(a) }}</span>
           <span v-if="loginStatus(a.id)?.autoLoginEnabled" class="meta-badge" title="已开启 401 / 令牌过期时自动重登一次">自动重登</span>
           <span v-if="a.blocked" class="blocked-pill" :data-confirmed="isBlocked(a)" :title="`${a.blocked.message}${isBlocked(a) ? '' : '（持续 30 分钟会发 TG 通知）'}`">{{ isBlocked(a) ? '探测受阻' : '受阻' }} · {{ blockedText(a) }}</span>
           <span v-else-if="credentialNote(a)" class="row-warning">{{ credentialNote(a) }}<template v-if="reloginNeeded(a.id) && !reloginable(a.id)"> · 未存密码</template></span>
@@ -296,12 +296,12 @@ function schedule(a: OverviewAccount) {
 
   <Transition name="selection">
     <div v-if="selectedIds.length && !batchBusy" class="probe-selection-bar" role="region" aria-label="已选账号的操作">
-      <span class="text-cp-sm">已选 <strong>{{ selectedIds.length }}</strong> 个<span v-if="selectedIds.length >= MAX_BATCH" class="text-cp-xs text-cp-text-tertiary">（单批上限 {{ MAX_BATCH }}）</span></span>
-      <span v-if="hiddenSelected" class="text-cp-xs text-cp-warning-text">其中 {{ hiddenSelected }} 个不在当前筛选里，也会被操作</span>
+      <span class="text-z-sm">已选 <strong>{{ selectedIds.length }}</strong> 个<span v-if="selectedIds.length >= MAX_BATCH" class="text-z-xs text-z-text-tertiary">（单批上限 {{ MAX_BATCH }}）</span></span>
+      <span v-if="hiddenSelected" class="text-z-xs text-z-warning-text">其中 {{ hiddenSelected }} 个不在当前筛选里，也会被操作</span>
       <button v-if="hiddenSelected" type="button" class="inline-action-btn" @click="keepVisible">只保留筛选出的</button>
       <span class="flex-1" />
       <ZButton size="small" type="primary" :disabled="!selectedAccounts.length" @click="emit('batchProbe', selectedAccounts)">批量探测</ZButton>
-      <ZButton size="small" :disabled="!selectedAccounts.length" @click="emit('batchConfig', selectedAccounts.map(a => a.id))">批量配置</ZButton>
+      <ZButton size="small" :disabled="!selectedIds.length" @click="emit('batchConfig', [...selectedIds])">批量设置</ZButton>
       <ZButton size="small" :disabled="batchBusy || !queryableSelection" @click="emit('batchManage', 'subscription', selectedIds)">查订阅</ZButton>
       <ZButton size="small" :disabled="batchBusy || !queryableSelection" @click="emit('batchManage', 'billing', selectedIds)">查账单</ZButton>
       <ZButton size="small" :disabled="batchBusy || !queryableSelection" @click="emit('batchManage', 'usage', selectedIds)">查用量</ZButton>

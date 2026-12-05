@@ -21,11 +21,11 @@ export function levelTag(level: Level | null | undefined): TagType {
 /** 格子颜色：未判定（探测了但失败、跳过、没发票）是深灰，没有探测是极浅的同尺寸竖条 */
 export function levelBar(level: Level | null | undefined): string {
   switch (level) {
-    case 'ok': return 'bg-cp-success'
-    case 'suspect': return 'bg-cp-warning'
-    case 'degraded': return 'bg-cp-error'
-    case 'unknown': return 'bg-cp-text-tertiary'
-    default: return 'bg-cp-fill-secondary'
+    case 'ok': return 'bg-z-success'
+    case 'suspect': return 'bg-z-warning'
+    case 'degraded': return 'bg-z-error'
+    case 'unknown': return 'bg-z-text-tertiary'
+    default: return 'bg-z-fill-secondary'
   }
 }
 

@@ -161,14 +161,14 @@ function surfaceColour(key: string): string {
       <figure v-if="usage.tokens" class="trend-chart tokens" aria-label="每日 Token">
         <div class="trend-head">
           <div class="flex flex-wrap items-center gap-2">
-            <span class="font-semibold text-cp-text">每日 Token</span>
+            <span class="font-semibold text-z-text">每日 Token</span>
             <span class="muted">
               区间合计 {{ compact(tokenTotal) }}
               <template v-if="usage.tokens.lifetime !== undefined"> · 累计 {{ compact(usage.tokens.lifetime) }}</template>
               <template v-if="usage.tokens.threads !== undefined"> · {{ usage.tokens.threads }} 个对话</template>
             </span>
           </div>
-          <span v-if="activeTokenDay" class="font-mono text-cp-xs text-cp-text">
+          <span v-if="activeTokenDay" class="font-mono text-z-xs text-z-text">
             <strong>{{ activeTokenDay.date }}</strong> · {{ compact(activeTokenDay.tokens) }} Token
             <template v-if="tokenTotal > 0">
               （占区间 {{ percent(activeTokenDay.tokens / tokenTotal, 0) }}）
@@ -194,7 +194,7 @@ function surfaceColour(key: string): string {
             >
               <i
                 class="trend-bar-seg"
-                :style="{ flexGrow: 1, background: activeTokenIndex === idx ? 'var(--series-1)' : 'var(--cp-color-text-tertiary)' }"
+                :style="{ flexGrow: 1, background: activeTokenIndex === idx ? 'var(--series-1)' : 'var(--z-color-text-tertiary)' }"
               />
             </span>
           </button>

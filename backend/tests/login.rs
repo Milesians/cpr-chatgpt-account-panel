@@ -1325,3 +1325,250 @@ async fn login_progress_endpoint_and_error_stages_are_reported() {
     assert_eq!(code, 200, "{after_err}");
     assert_eq!(after_err, json!({ "progress": Value::Null }));
 }
+
+#[tokio::test]
+async fn batch_auto_login_skips_accounts_without_password_and_preserves_latches() {
+    let mut host = FakeHost::new(&["acct_a", "acct_b", "acct_c", "acct_d"]);
+    host.forbidden_secrets = vec![TEST_PASSWORD.to_owned(), TEST_TOTP.to_owned()];
+    let mut peer = Peer::start(test_config()).await;
+
+    for (id, totp) in [
+        ("acct_a", Some(TEST_TOTP)),
+        ("acct_b", None),
+        ("acct_d", None),
+    ] {
+        let mut payload = json!({
+            "accountId": id,
+            "password": TEST_PASSWORD,
+        });
+        if let Some(secret) = totp {
+            payload["totp"] = json!(secret);
+        }
+        let (code, body) = peer
+            .api(
+                "POST",
+                "api/login/credentials",
+                "",
+                Some(payload),
+                &mut host,
+            )
+            .await;
+        assert_eq!(code, 200, "{body}");
+    }
+
+    let (code, body) = peer
+        .api(
+            "POST",
+            "api/login/auto-login",
+            "",
+            Some(json!({"accountId": "acct_b", "enabled": true})),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+
+    // acct_a 关闭状态但带有遗留信号；acct_b 已开启且带有当前凭据周期的锁定键
+    {
+        let (rec_a, _) = host
+            .state
+            .get_mut(&("login".to_owned(), "acct_a".to_owned()))
+            .unwrap();
+        rec_a["autoLoginTriggerKey"] = json!("credential_state:7:expired");
+        rec_a["autoLoginSignal"] =
+            json!({"atMs": 123, "code": "token_revoked", "message": "expired"});
+
+        let (rec_b, _) = host
+            .state
+            .get_mut(&("login".to_owned(), "acct_b".to_owned()))
+            .unwrap();
+        rec_b["autoLoginTriggerKey"] = json!("unauthorized:7");
+        rec_b["autoLoginSignal"] = json!({"atMs": 456, "code": "unauthorized", "message": "401"});
+    }
+
+    // 1. 批量开启 ["acct_a", "acct_b", "acct_c"]
+    let puts_before = host
+        .calls
+        .iter()
+        .filter(|c| c.as_str() == "host.state.put")
+        .count();
+    let calls_before = host.calls.len();
+    let (code, body) = peer
+        .api(
+            "POST",
+            "api/login/auto-login/batch",
+            "",
+            Some(json!({"accountIds": ["acct_a", "acct_b", "acct_c"], "enabled": true})),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "ok": true,
+            "enabled": true,
+            "updated": 2,
+            "changed": 1,
+            "unchanged": 1,
+            "skipped": 1,
+            "skippedNoPassword": 1,
+            "skippedAccountIds": ["acct_c"],
+        })
+    );
+    assert_no_secret_in_value(&body, &[]);
+
+    let rec_a = host.get("login", "acct_a").unwrap();
+    assert_eq!(rec_a["autoLoginEnabled"], true);
+    assert!(rec_a.get("autoLoginTriggerKey").is_none(), "{rec_a}");
+    assert!(rec_a.get("autoLoginSignal").is_none(), "{rec_a}");
+
+    let rec_b = host.get("login", "acct_b").unwrap();
+    assert_eq!(rec_b["autoLoginEnabled"], true);
+    assert_eq!(rec_b["autoLoginTriggerKey"], "unauthorized:7");
+    assert_eq!(rec_b["autoLoginSignal"]["code"], "unauthorized");
+
+    assert!(host.get("login", "acct_c").is_none());
+    assert_eq!(
+        host.get("login", "acct_d").unwrap()["autoLoginEnabled"],
+        false
+    );
+
+    let puts_after = host
+        .calls
+        .iter()
+        .filter(|c| c.as_str() == "host.state.put")
+        .count();
+    assert_eq!(puts_after - puts_before, 1);
+    assert!(
+        !host.calls[calls_before..]
+            .iter()
+            .any(|c| c == "host.auth.get" || c.starts_with("host.http."))
+    );
+
+    // 2. 批量关闭 ["acct_a", "acct_b", "acct_c"]
+    let puts_before = host
+        .calls
+        .iter()
+        .filter(|c| c.as_str() == "host.state.put")
+        .count();
+    let (code, body) = peer
+        .api(
+            "POST",
+            "api/login/auto-login/batch",
+            "",
+            Some(json!({"accountIds": ["acct_a", "acct_b", "acct_c"], "enabled": false})),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "ok": true,
+            "enabled": false,
+            "updated": 3,
+            "changed": 2,
+            "unchanged": 1,
+            "skipped": 0,
+            "skippedNoPassword": 0,
+            "skippedAccountIds": [],
+        })
+    );
+    assert_eq!(
+        host.get("login", "acct_a").unwrap()["autoLoginEnabled"],
+        false
+    );
+    assert_eq!(
+        host.get("login", "acct_b").unwrap()["autoLoginEnabled"],
+        false
+    );
+    assert!(host.get("login", "acct_c").is_none());
+    let puts_after = host
+        .calls
+        .iter()
+        .filter(|c| c.as_str() == "host.state.put")
+        .count();
+    assert_eq!(puts_after - puts_before, 2);
+
+    let (code, status_a) = peer
+        .api("GET", "api/login/status", "id=acct_a", None, &mut host)
+        .await;
+    assert_eq!(code, 200, "{status_a}");
+    assert_eq!(status_a["account"]["hasPassword"], true);
+    assert_eq!(status_a["account"]["hasTotp"], true);
+    assert_eq!(status_a["account"]["autoLoginEnabled"], false);
+
+    let (code, status_b) = peer
+        .api("GET", "api/login/status", "id=acct_b", None, &mut host)
+        .await;
+    assert_eq!(code, 200, "{status_b}");
+    assert_eq!(status_b["account"]["hasPassword"], true);
+    assert_eq!(status_b["account"]["autoLoginEnabled"], false);
+
+    // 3. 全部未存密码时开启不写盘
+    let puts_before = host
+        .calls
+        .iter()
+        .filter(|c| c.as_str() == "host.state.put")
+        .count();
+    let (code, body) = peer
+        .api(
+            "POST",
+            "api/login/auto-login/batch",
+            "",
+            Some(json!({"accountIds": ["acct_c"], "enabled": true})),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "ok": true,
+            "enabled": true,
+            "updated": 0,
+            "changed": 0,
+            "unchanged": 0,
+            "skipped": 1,
+            "skippedNoPassword": 1,
+            "skippedAccountIds": ["acct_c"],
+        })
+    );
+    let puts_after = host
+        .calls
+        .iter()
+        .filter(|c| c.as_str() == "host.state.put")
+        .count();
+    assert_eq!(puts_after - puts_before, 0);
+}
+
+#[tokio::test]
+async fn invalid_batch_auto_login_changes_nothing() {
+    let mut host = FakeHost::new(&["acct_a", "acct_b"]);
+    host.accounts[1]["authentication_kind"] = json!("apikey");
+    let mut peer = Peer::start(test_config()).await;
+
+    for request in [
+        json!({"accountIds": [], "enabled": true}),
+        json!({"accountIds": vec!["acct_a"; 201], "enabled": true}),
+        json!({"accountIds": ["acct_a", "acct_a"], "enabled": true}),
+        json!({"accountIds": [""], "enabled": true}),
+        json!({"accountIds": [" acct_a "], "enabled": true}),
+        json!({"accountIds": ["acct_a"]}),
+        json!({"accountIds": ["acct_a"], "enabled": true, "extra": true}),
+        json!({"accountIds": ["acct_a", "missing"], "enabled": true}),
+        json!({"accountIds": ["acct_a", "acct_b"], "enabled": true}),
+    ] {
+        let (code, body) = peer
+            .api(
+                "POST",
+                "api/login/auto-login/batch",
+                "",
+                Some(request.clone()),
+                &mut host,
+            )
+            .await;
+        assert_eq!(code, 400, "{request}: {body}");
+    }
+    assert!(!host.calls.iter().any(|c| c == "host.state.put"));
+}

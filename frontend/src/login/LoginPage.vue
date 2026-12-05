@@ -429,7 +429,7 @@ onMounted(loadProxies)
 
       <div class="flex flex-wrap items-center justify-between gap-3 text-xs">
         <div class="flex flex-wrap items-center gap-4">
-          <label class="inline-flex max-w-full flex-wrap items-center gap-2 text-cp-text-secondary">
+          <label class="inline-flex max-w-full flex-wrap items-center gap-2 text-z-text-secondary">
             <span class="whitespace-nowrap">新账号出口：</span>
             <select v-model="proxyId" class="cp-select w-72 max-w-full" aria-label="新账号出口" :disabled="loadingProxies || importing">
               <option v-if="proxyId === null" :value="null" disabled>{{ loadingProxies ? '正在读取代理…' : '选择直连或代理' }}</option>
@@ -537,12 +537,12 @@ onMounted(loadProxies)
               class="card-row import-preview-row"
               :class="{ 'has-progress': hasImportProgress }"
             >
-              <div class="font-mono font-semibold text-cp-text-secondary cell-item" data-label="行号">
+              <div class="font-mono font-semibold text-z-text-secondary cell-item" data-label="行号">
                 #{{ item.line }}
               </div>
 
               <div class="min-w-0 cell-item" data-label="邮箱">
-                <div class="font-semibold truncate text-cp-text">{{ item.email || '—' }}</div>
+                <div class="font-semibold truncate text-z-text">{{ item.email || '—' }}</div>
               </div>
 
               <div class="cell-item" data-label="类型">
@@ -552,7 +552,7 @@ onMounted(loadProxies)
               </div>
 
               <div class="cell-item" data-label="2FA">
-                <span class="text-xs" :class="item.hasTotp ? 'text-cp-text font-medium' : 'muted'">
+                <span class="text-xs" :class="item.hasTotp ? 'text-z-text font-medium' : 'muted'">
                   {{ item.hasTotp ? '含 2FA' : '无 2FA' }}
                 </span>
               </div>
@@ -620,7 +620,7 @@ onMounted(loadProxies)
               aria-label="浏览器手动登录"
             >
               <div class="detail-card-head">
-                <strong class="text-xs text-cp-text">
+                <strong class="text-xs text-z-text">
                   浏览器手动登录：{{ manualTarget.email }}（{{ manualTarget.kind === 'team' ? 'Team' : '个人' }}）
                 </strong>
                 <ZButton size="small" @click="manualTarget = null">

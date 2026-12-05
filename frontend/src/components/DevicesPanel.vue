@@ -277,15 +277,15 @@ function onReloginFailed(payload: { message: string }) {
           </div>
 
           <div class="cell-item" data-label="客户端">
-            <span class="font-medium text-cp-text">{{ d.apps.join('、') || '—' }}</span>
+            <span class="font-medium text-z-text">{{ d.apps.join('、') || '—' }}</span>
           </div>
 
           <div class="cell-item" data-label="最近登录">
-            <span class="font-medium tabular-nums text-cp-text">{{ dateTime(d.last_signed_in_ms) }}</span>
+            <span class="font-medium tabular-nums text-z-text">{{ dateTime(d.last_signed_in_ms) }}</span>
           </div>
 
           <div class="cell-item" data-label="地点">
-            <span class="inline-flex items-center gap-1 text-cp-text">
+            <span class="inline-flex items-center gap-1 text-z-text">
               <MapPin v-if="where(d)" :size="12" class="muted" aria-hidden="true" />
               <span>{{ where(d) || '—' }}</span>
             </span>

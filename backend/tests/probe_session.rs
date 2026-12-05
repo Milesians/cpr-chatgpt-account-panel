@@ -690,12 +690,9 @@ async fn modeltrace_goes_through_the_cpr_model_chain_one_challenge_at_a_time() {
     assert_eq!(params["protocol"], "openai");
     assert_eq!(params["operation"], "generate");
     assert_eq!(body["model"], "gpt-6-astra");
-    assert!(
-        body["input"][0]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("1 到 355")
-    );
+    let prompt = body["input"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(prompt.contains("355"), "{prompt}");
+    assert!(prompt.contains("禁止调用或借助任何工具"), "{prompt}");
     assert!(
         host.seen_http.is_empty(),
         "ModelTrace must not go around CPR"
@@ -1214,6 +1211,19 @@ async fn modeltrace_needs_a_configured_client_key_and_creates_nothing() {
         models["cpr"].is_null(),
         "no key, no CPR model list: {models}"
     );
+    assert_eq!(models["aliases"], json!({}), "v6 bank includes gpt-6.1-sol");
+    let (status, sol_plan) = peer
+        .api(
+            "POST",
+            "api/probe/plan",
+            "",
+            Some(json!({"account_id":"acct_a","method":"modeltrace","model":"gpt-6.1-sol"})),
+            &mut host,
+        )
+        .await;
+    assert_eq!(status, 200, "{sol_plan}");
+    assert_eq!(sol_plan["request"]["fingerprint"], "gpt-6.1-sol");
+    assert_eq!(sol_plan["request"]["in_bank"], true);
     assert!(host.seen_models.is_empty());
     assert!(
         !host

@@ -46,7 +46,7 @@ async function testTelegram() {
   <div class="probe-detail-page">
     <header class="detail-header detail-header-bar">
       <ZButton variant="text" aria-label="返回列表" @click="emit('back')"><ArrowLeft class="size-4" aria-hidden="true" /> 返回列表</ZButton>
-      <h1 class="m-0 text-lg font-semibold text-cp-text">设置</h1>
+      <h1 class="m-0 text-lg font-semibold text-z-text">设置</h1>
       <span class="flex-1" />
       <ZSegmented v-model="tab" :options="tabs" aria-label="设置分类" />
     </header>
@@ -81,7 +81,7 @@ async function testTelegram() {
         </div>
         <div class="settings-row">
           <span>自动探测最短间隔</span>
-          <span class="text-cp-text-secondary">{{ overview ? `${overview.config.min_interval_minutes} 分钟` : '—' }}</span>
+          <span class="text-z-text-secondary">{{ overview ? `${overview.config.min_interval_minutes} 分钟` : '—' }}</span>
         </div>
         <p class="settings-note">在 CPR 的插件详情 → 设置里修改。自动测票要同时开启后台任务和真实探测；手动探测只需要开启真实探测。后台任务也负责凭据异常监控、自动分组、通知重试和指纹库同步。</p>
       </section>
@@ -90,15 +90,15 @@ async function testTelegram() {
         <h2 class="settings-title">ModelTrace 指纹库</h2>
         <div class="settings-row">
           <span>当前版本</span>
-          <span v-if="overview" class="font-mono text-cp-xs text-cp-text-secondary">{{ overview.bank.commit.slice(0, 10) }} · {{ overview.bank.source === 'github' ? 'GitHub' : '内置' }} · {{ overview.bank.models.length }} 个模型</span>
+          <span v-if="overview" class="font-mono text-z-xs text-z-text-secondary">{{ overview.bank.commit.slice(0, 10) }} · {{ overview.bank.source === 'github' ? 'GitHub' : '内置' }} · {{ overview.bank.models.length }} 个模型</span>
           <span class="flex-1" />
           <ZButton size="small" :loading="syncing" @click="syncBank"><RefreshCw :size="14" aria-hidden="true" /> 立即同步</ZButton>
         </div>
         <p v-if="overview?.bank.checked_ms" class="settings-note">上次检查 {{ dateTime(overview.bank.checked_ms) }}，按“指纹库同步间隔”（{{ overview.config.fingerprint_sync_hours ? `${overview.config.fingerprint_sync_hours} 小时` : '已关闭' }}）自动同步。</p>
-        <p v-if="overview?.bank.error" class="m-0 text-cp-xs text-cp-warning-text">{{ overview.bank.error }}</p>
+        <p v-if="overview?.bank.error" class="m-0 text-z-xs text-z-warning-text">{{ overview.bank.error }}</p>
       </section>
-      <p v-if="notice" class="m-0 text-cp-xs text-cp-success" role="status">{{ notice }}</p>
-      <p v-if="error" class="m-0 rounded-cp bg-cp-error-container px-3 py-2 text-cp-sm text-cp-error-on-container" role="alert">{{ error }}</p>
+      <p v-if="notice" class="m-0 text-z-xs text-z-success" role="status">{{ notice }}</p>
+      <p v-if="error" class="m-0 rounded-z bg-z-error-container px-3 py-2 text-z-sm text-z-error-on-container" role="alert">{{ error }}</p>
     </template>
   </div>
 </template>

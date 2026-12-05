@@ -478,7 +478,7 @@ onMounted(() => void loadStatus())
       <span>自动重登成功（{{ dateTime(status.autoLoginLast.atMs) }}）：{{ status.autoLoginLast.trigger }}</span>
     </p>
     <div v-if="choices.length" class="flex flex-wrap items-center gap-2 text-xs" role="group" aria-label="选一个重登">
-      <span class="text-cp-text-secondary">选一个{{ choices[0]?.kind === 'organization' ? '组织' : '工作区' }}直接重登：</span>
+      <span class="text-z-text-secondary">选一个{{ choices[0]?.kind === 'organization' ? '组织' : '工作区' }}直接重登：</span>
       <ZButton
         v-for="c in choices"
         :key="c.kind + c.id"
@@ -633,7 +633,7 @@ onMounted(() => void loadStatus())
 
     <div v-if="showManualOAuth" class="sub-panel">
       <div class="detail-card-head">
-        <strong class="text-xs text-cp-text">浏览器手动登录（遇到 Cloudflare 验证或邮箱验证码时使用）</strong>
+        <strong class="text-xs text-z-text">浏览器手动登录（遇到 Cloudflare 验证或邮箱验证码时使用）</strong>
         <ZButton
           size="small"
           :loading="startingOAuth"
