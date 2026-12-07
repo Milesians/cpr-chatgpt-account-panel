@@ -46,6 +46,8 @@ pub(crate) fn routes() -> Vec<ManagementRoute> {
         route("GET", "api/probe/groups"),
         route("GET", "api/probe/groups/cpr"),
         route("POST", "api/probe/groups"),
+        route("POST", "api/probe/groups/preview"),
+        route("POST", "api/probe/groups/sync"),
     ]
 }
 
@@ -169,12 +171,15 @@ async fn route(app: &Probe, call: &TypedCall<ManagementRequest>) -> Result<Value
         ("GET", "api/probe/groups") => groups_view(app, host).await,
         ("GET", "api/probe/groups/cpr") => cpr_groups(app, host).await,
         ("POST", "api/probe/groups") => save_groups(app, host, decode(call)?).await,
+        ("POST", "api/probe/groups/preview") => preview_groups(app, host).await,
+        ("POST", "api/probe/groups/sync") => sync_groups(app, host).await,
         _ => Err(ApiError::new(404, "not_found", "没有这个接口")),
     }
 }
 
 async fn groups_view(app: &Probe, host: &HostClient) -> Result<Value, ApiError> {
     let (config, _) = store::group_config(host).await?;
+    let status = app.groups.load_status(host).await;
     // 页面的账号类型选项：CPR 里可探测账号现有的套餐
     let plans: std::collections::BTreeSet<String> = host::openai_accounts(host)
         .await?
@@ -186,18 +191,18 @@ async fn groups_view(app: &Probe, host: &HostClient) -> Result<Value, ApiError> 
         "enabled": config.enabled,
         "rules": config.rules,
         "max_rules": crate::probe::groups::MAX_RULES,
-        "status": app.groups.status(),
+        "status": status,
         "plans": plans,
     }))
 }
 
 /// 页面下拉框用的 CPR 现有分组；插件自己维护成员的标成不可选
 async fn cpr_groups(app: &Probe, host: &HostClient) -> Result<Value, ApiError> {
-    let groups = crate::probe::admin::Admin::new(host)
+    let groups = crate::admin::Admin::new(host)
         .groups()
         .await
         .map_err(|reason| ApiError::new(502, "admin_failed", reason))?;
-    let forbidden = app.groups.plugin_group_ids();
+    let forbidden = app.groups.load_plugin_group_ids(host).await;
     let groups: Vec<Value> = groups
         .into_iter()
         .map(|g| {
@@ -220,7 +225,7 @@ async fn save_groups(
         .any(|r| r.group_id.as_deref().is_some_and(|g| !g.is_empty()))
     {
         Some(
-            crate::probe::admin::Admin::new(host)
+            crate::admin::Admin::new(host)
                 .groups()
                 .await
                 .map_err(|reason| ApiError::new(502, "admin_failed", reason))?,
@@ -228,7 +233,7 @@ async fn save_groups(
     } else {
         None
     };
-    let forbidden = app.groups.plugin_group_ids();
+    let forbidden = app.groups.load_plugin_group_ids(host).await;
     let existing = crate::probe::groups::Existing {
         groups: groups.as_deref(),
         forbidden: &forbidden,
@@ -247,6 +252,36 @@ async fn save_groups(
         .after_save(&app.runner, host, &accounts, input.enabled && !was_enabled)
         .await?;
     groups_view(app, host).await
+}
+
+async fn preview_groups(app: &Probe, host: &HostClient) -> Result<Value, ApiError> {
+    let accounts = host::openai_accounts(host).await?;
+    let preview = app
+        .groups
+        .preview_sync(host, &accounts)
+        .await
+        .map_err(|e| {
+            if e.invalid {
+                ApiError::invalid(e.message)
+            } else {
+                ApiError::new(502, "admin_failed", e.message)
+            }
+        })?;
+    Ok(json!(preview))
+}
+
+async fn sync_groups(app: &Probe, host: &HostClient) -> Result<Value, ApiError> {
+    let accounts = host::openai_accounts(host).await?;
+    let result = app.groups.sync_now(host, &accounts).await.map_err(|e| {
+        if e.invalid {
+            ApiError::invalid(e.message)
+        } else {
+            ApiError::new(502, "admin_failed", e.message)
+        }
+    })?;
+    let mut out = json!(result);
+    out["view"] = groups_view(app, host).await?;
+    Ok(out)
 }
 
 fn parse_query(query: &str) -> HashMap<String, String> {

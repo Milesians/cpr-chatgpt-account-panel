@@ -1,6 +1,5 @@
 //! 测票与 ModelTrace、自动探测、通知和分组。
 
-mod admin;
 pub mod bank_sync;
 pub mod codex;
 pub mod config;
@@ -35,9 +34,11 @@ impl Probe {
         }
     }
 
-    #[must_use]
-    pub(crate) fn plugin_group_ids(&self) -> std::collections::BTreeSet<String> {
-        self.groups.plugin_group_ids()
+    pub(crate) async fn load_plugin_group_ids(
+        &self,
+        host: &HostClient,
+    ) -> std::collections::BTreeSet<String> {
+        self.groups.load_plugin_group_ids(host).await
     }
 
     pub(crate) async fn reconcile(

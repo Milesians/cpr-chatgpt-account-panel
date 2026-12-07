@@ -471,19 +471,58 @@ const bridgePayload = {
   signOutVoided: { signed_out: 3, remaining: 0, cpr_voided: true },
   probe: (() => {
     const account = { ...mockAccounts[0], supported: true, running: null, blocked: null }
+    const accountOk = { ...mockAccounts[1], supported: true, running: null, blocked: null }
     const health = { level: 'degraded', last_run_id: 'probe-1', model: 'gpt-6-luna', changed_ms: now }
+    const healthOk = { level: 'ok', last_run_id: 'probe-2', model: 'gpt-6-luna', changed_ms: now - 300_000 }
     const turnstate = { schedule: { enabled: false, model: 'gpt-6-luna', interval_minutes: 60 }, health, runs: [], daily: [] }
     const modeltrace = { ...turnstate, health: null, schedule: { ...turnstate.schedule, model: 'gpt-6.1-sol' } }
     const config = { probe_enabled: false, probe_maintenance_enabled: false, min_interval_minutes: 30, fingerprint_sync_hours: 6 }
     const rate = { judged: 1, ok: 0 }
+    const rateOk = { judged: 1, ok: 1 }
     return {
-      status: { accounts: { [account.id]: { level: health.level, blocked: false, running: false } } },
+      status: {
+        accounts: {
+          [account.id]: { level: health.level, blocked: false, running: false },
+          [accountOk.id]: { level: healthOk.level, blocked: false, running: false },
+        },
+      },
       account: { account: { ...account, methods: { turnstate, modeltrace } }, config },
       overview: {
-        now_ms: now, range: { hours: 24, start_ms: now - dayMs, slot_ms: 1800_000, slots: 48 }, config,
-        accounts: [{ ...account, health, schedule: { turnstate: turnstate.schedule, modeltrace: modeltrace.schedule }, latest: {}, rate, rate_24h: rate, rate_7d: rate, strip: [{ i: 40, degraded: 1 }] }],
+        now_ms: now,
+        range: { hours: 24, start_ms: now - dayMs, slot_ms: 1800_000, slots: 48 },
+        config,
+        accounts: [
+          { ...account, health, schedule: { turnstate: turnstate.schedule, modeltrace: modeltrace.schedule }, latest: {}, rate, rate_24h: rate, rate_7d: rate, strip: [{ i: 40, degraded: 1 }] },
+          { ...accountOk, health: healthOk, schedule: { turnstate: turnstate.schedule, modeltrace: modeltrace.schedule }, latest: {}, rate: rateOk, rate_24h: rateOk, rate_7d: rateOk, strip: [{ i: 40, ok: 1 }] },
+        ],
       },
       models: { bank: [], cpr: ['gpt-6-luna', 'gpt-6.1-sol'], aliases: {} },
+      groupsView: {
+        enabled: true,
+        rules: [
+          { id: 'auto-00000001', name: '测票正常', color: '#22C55EFF', levels: ['ok'] },
+          { id: 'auto-00000002', name: '主力异常', color: '#EF4444FF', levels: ['suspect', 'degraded'] },
+        ],
+        max_rules: 8,
+        plans: ['plus', 'team', 'pro'],
+        status: {
+          synced_ms: now - 3600_000,
+          rules: {
+            'auto-00000001': { group_id: 'grp-auto', group_name: '测票正常' },
+            'auto-00000002': { group_id: 'grp-auto-bad', group_name: '主力异常' },
+          },
+          changes: [
+            {
+              account_id: account.id,
+              from: 'ok',
+              to: 'degraded',
+              at_ms: now - 3600_000,
+              added: ['主力异常'],
+              removed: ['测票正常'],
+            },
+          ],
+        },
+      },
     }
   })(),
   loginOverview: {
@@ -627,6 +666,85 @@ window.codexProxyPlugin = {
           },
         });
       }
+    }
+    if (fn === 'api/probe/groups') {
+      if (input.method === 'GET') {
+        return __reply(__MOCK__.probe.groupsView);
+      }
+      const nextRules = (payload.rules || []).map((r, idx) => {
+        if (typeof r.weight === 'number' && (r.weight < 1 || r.weight > 100)) {
+          return null;
+        }
+        return {
+          ...r,
+          id: r.id || ('auto-0000000' + (idx + 1)),
+          plans: Array.isArray(r.plans) && r.plans.length ? r.plans : undefined,
+        };
+      });
+      if (nextRules.some(r => r === null)) {
+        return __reply({ error: { code: 'invalid_request', message: '账号权重必须在 1 到 100 之间' } }, 400);
+      }
+      const rulesStatus = {};
+      for (const r of nextRules) {
+        rulesStatus[r.id] = { group_id: r.group_id || ('grp-' + r.id), group_name: r.name };
+      }
+      __MOCK__.probe.groupsView = {
+        ...__MOCK__.probe.groupsView,
+        enabled: Boolean(payload.enabled),
+        rules: nextRules,
+        status: {
+          ...__MOCK__.probe.groupsView.status,
+          synced_ms: Date.now(),
+          rules: rulesStatus,
+        },
+      };
+      return __reply(__MOCK__.probe.groupsView);
+    }
+    if (fn === 'api/probe/groups/preview' || fn === 'api/probe/groups/sync') {
+      const gv = __MOCK__.probe.groupsView;
+      const items = [
+        {
+          account_id: 'acc-codex',
+          level: 'ok',
+          plan: 'plus',
+          added: [gv.rules[0]?.name || '测票正常'],
+          removed: [],
+          ...(gv.rules[0]?.weight !== undefined ? { weight_from: 1, weight_to: gv.rules[0].weight } : {}),
+        },
+        {
+          account_id: 'acc-work',
+          level: 'degraded',
+          plan: 'team',
+          added: [],
+          removed: [gv.rules[0]?.name || '测票正常'],
+          ...(gv.rules[1]?.weight !== undefined ? { weight_from: 1, weight_to: gv.rules[1].weight } : {}),
+        },
+      ];
+      const summary = {
+        total_accounts: __MOCK__.probe.overview.accounts.length,
+        affected_accounts: items.length,
+        add_count: items.reduce((n, i) => n + i.added.length, 0),
+        remove_count: items.reduce((n, i) => n + i.removed.length, 0),
+        weight_change_count: items.filter(i => i.weight_to !== undefined).length,
+        warnings: [],
+      };
+      if (fn === 'api/probe/groups/preview') {
+        return __reply({ ...summary, items });
+      }
+      const nowMs = Date.now();
+      const newChanges = items.map(i => ({
+        account_id: i.account_id,
+        from: i.level,
+        to: i.level,
+        at_ms: nowMs,
+        added: i.added,
+        removed: i.removed,
+        source: 'manual',
+        ...(i.weight_to !== undefined ? { weight_from: i.weight_from, weight_to: i.weight_to } : {}),
+      }));
+      gv.status.synced_ms = nowMs;
+      gv.status.changes = [...newChanges, ...gv.status.changes].slice(0, 20);
+      return __reply({ ...summary, view: gv });
     }
     if (fn.startsWith('api/probe/') && __MOCK__.probe[fn.slice('api/probe/'.length)])
       return __reply(__MOCK__.probe[fn.slice('api/probe/'.length)]);
@@ -1565,6 +1683,113 @@ try {
     return { title: document.querySelector('.detail-header-bar h1')?.textContent.trim() || '' };
   `)
   assert.equal(jumpToImportedDetail.title, 'new-plus@acme.io', '点击查看详情应进入新导入账号的详情页')
+
+  // ── 5. 设置 → 自动分组（权重、规则排序、冲突提示、预览并立即同步） ──
+  const groupsInitial = await evaluate(`
+    document.querySelector('button[aria-label="返回列表"]').click();
+    await new Promise(r => setTimeout(r, 120));
+    document.querySelector('button[aria-label="探测设置"]').click();
+    await new Promise(r => setTimeout(r, 240));
+    const cards = [...document.querySelectorAll('[data-rule]')];
+    return {
+      cardCount: cards.length,
+      card0: cards[0]?.innerText || '',
+      card1: cards[1]?.innerText || '',
+    };
+  `)
+  assert.equal(groupsInitial.cardCount, 2, '自动分组页应渲染 2 条规则卡片')
+  assert.match(groupsInitial.card0, /#1/)
+  assert.match(groupsInitial.card0, /当前匹配 1 个账号/)
+  assert.match(groupsInitial.card1, /#2/)
+  assert.match(groupsInitial.card1, /当前匹配 1 个账号/)
+
+  // 为规则 1 设权重 80，为规则 2 勾选「正常」（制造重叠）并设权重 20，验证冲突提示条和上下移排序
+  const weightAndConflict = await evaluate(`
+    const setCardWeight = async (card, weightVal, alsoOk = false) => {
+      if (alsoOk) {
+        const okLabel = [...card.querySelectorAll('label')].find(el => el.textContent.trim() === '正常');
+        okLabel?.querySelector('input[type="checkbox"]')?.click();
+        await new Promise(r => setTimeout(r, 50));
+      }
+      const wLabel = [...card.querySelectorAll('label')].find(el => el.textContent.includes('入组时设置账号权重'));
+      wLabel?.querySelector('input[type="checkbox"]')?.click();
+      await new Promise(r => setTimeout(r, 80));
+      const numInput = card.querySelector('.z-input-number input');
+      if (!numInput) throw new Error('missing ZInputNumber input');
+      numInput.value = String(weightVal);
+      numInput.dispatchEvent(new Event('input', { bubbles: true }));
+      numInput.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 60));
+    };
+    const cards = [...document.querySelectorAll('[data-rule]')];
+    await setCardWeight(cards[0], 80, false);
+    await setCardWeight(cards[1], 20, true);
+    const conflictText = document.querySelector('.rule-conflict-banner')?.innerText || '';
+    const moveDownBtn = cards[0].querySelector('button[aria-label^="下移规则"]');
+    moveDownBtn.click();
+    await new Promise(r => setTimeout(r, 80));
+    const afterDownFirst = document.querySelectorAll('[data-rule]')[0]?.innerText || '';
+    const moveUpBtn = document.querySelectorAll('[data-rule]')[1]?.querySelector('button[aria-label^="上移规则"]');
+    moveUpBtn.click();
+    await new Promise(r => setTimeout(r, 80));
+    const afterUpFirst = document.querySelectorAll('[data-rule]')[0]?.innerText || '';
+    return { conflictText, afterDownFirst, afterUpFirst };
+  `)
+  assert.match(weightAndConflict.conflictText, /#1「测票正常」\(权重 80\) 优先于 #2「主力异常」\(权重 20\)/)
+  assert.match(weightAndConflict.conflictText, /当前重叠 1 个账号/)
+  assert.match(weightAndConflict.afterDownFirst, /主力异常/)
+  assert.match(weightAndConflict.afterUpFirst, /测票正常/)
+
+  await evaluate(`
+    const saveBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === '保存自动分组');
+    saveBtn.click();
+    await new Promise(r => setTimeout(r, 200));
+  `)
+  await capture('21-probe-groups-light', 1440, 1080, 'light')
+  await capture('22-probe-groups-dark', 1440, 1080, 'dark')
+  await capture('23-probe-groups-390px', 390, 1280, 'light')
+  await assertNoClippedButtons('390px 自动分组设置页')
+  await setViewport(1440, 960, 'light')
+
+  // 打开预览并立即同步弹窗
+  const previewCheck = await evaluate(`
+    const previewBtn = [...document.querySelectorAll('button')].find(b => b.textContent.includes('预览并立即同步'));
+    if (!previewBtn || previewBtn.disabled) throw new Error('preview button should be enabled after save');
+    previewBtn.click();
+    await new Promise(r => setTimeout(r, 200));
+    const dlg = [...document.querySelectorAll('[role="dialog"]')].find(el => !el.closest('[inert]') && el.textContent.includes('预览立即同步'));
+    return {
+      open: Boolean(dlg),
+      text: dlg?.innerText || '',
+    };
+  `)
+  assert.equal(previewCheck.open, true, '点击预览并立即同步应打开预览弹窗')
+  assert.match(previewCheck.text, /dev@PersonalLongDomainExample\.org/)
+  assert.match(previewCheck.text, /\+ 测票正常/)
+  assert.match(previewCheck.text, /- 测票正常/)
+  assert.match(previewCheck.text, /权重 1 → 80/)
+
+  await capture('24-groups-sync-preview-light', 1440, 960, 'light')
+  await capture('25-groups-sync-preview-dark', 1440, 960, 'dark')
+  await capture('26-groups-sync-preview-390px', 390, 844, 'light')
+  await assertNoClippedButtons('390px 自动分组同步预览弹窗')
+  await setViewport(1440, 960, 'light')
+
+  const syncDone = await evaluate(`
+    const dlg = [...document.querySelectorAll('[role="dialog"]')].find(el => !el.closest('[inert]') && el.textContent.includes('预览立即同步'));
+    const confirmBtn = [...dlg.querySelectorAll('button')].find(b => b.textContent.includes('确认同步 2 个账号'));
+    confirmBtn.click();
+    await new Promise(r => setTimeout(r, 220));
+    const stillOpen = [...document.querySelectorAll('[role="dialog"]')].some(el => !el.closest('[inert]') && el.textContent.includes('预览立即同步'));
+    return {
+      stillOpen,
+      bodyText: document.body.innerText,
+    };
+  `)
+  assert.equal(syncDone.stillOpen, false, '确认同步后预览弹窗应关闭')
+  assert.match(syncDone.bodyText, /已完成立即同步：更新 2 个账号/)
+  assert.match(syncDone.bodyText, /手动同步/)
+  assert.match(syncDone.bodyText, /权重 1 → 80/)
 
   assert.deepEqual(errors, [], `页面运行不应有未捕获异常: ${errors.join('; ')}`)
   console.log('UI check passed. Generated screenshots:')

@@ -565,3 +565,355 @@ async fn rules_can_filter_by_account_type() {
     );
     assert_eq!(cpr(&host, "acct_new"), set(&[MAIN]));
 }
+
+fn weight_of(host: &FakeHost, account: &str) -> u16 {
+    host.cpr_account_weights.get(account).copied().unwrap_or(1)
+}
+
+#[tokio::test]
+async fn rule_weights_validate_and_follow_rule_order_precedence() {
+    let mut host = cpr_host();
+    host.accounts[0]["plan_type"] = json!("team");
+    host.accounts[1]["plan_type"] = json!("team");
+    health(&mut host, "acct_ok", "ok");
+    health(&mut host, "acct_bad", "degraded");
+    let mut peer = Peer::start(admin_config()).await;
+
+    for bad_weight in [0_u64, 101_u64] {
+        let (status, body) = save(
+            &mut peer,
+            &mut host,
+            json!({"enabled": true, "rules": [
+                {"name": "权重越界", "color": "#22C55EFF", "levels": ["ok"], "weight": bad_weight},
+            ]}),
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+    }
+
+    // 规则 0（高优）针对 team 正常设权重 90；规则 1（低优）针对全部正常设权重 50；规则 2 为无权重的异常兜底组
+    let (status, view) = save(
+        &mut peer,
+        &mut host,
+        json!({"enabled": true, "rules": [
+            {"name": "Team 主力", "color": "#22C55EFF", "levels": ["ok"], "plans": ["team"], "weight": 90},
+            {"group_id": MAIN, "levels": ["ok"], "weight": 50},
+            {"group_id": BAD, "levels": ["suspect", "degraded"]},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{view}");
+    let team_id = rule_id(&view, "Team 主力");
+    let main_id = rule_id(&view, "主力");
+    let bad_id = rule_id(&view, "隔离");
+
+    // 1. acct_bad（team）从 degraded -> ok：同时命中规则 0 和规则 1，按顺序赢家为规则 0（权重 90）
+    confirm(&mut peer, &mut host, "acct_bad", "ok").await;
+    peer.reconcile(&mut host).await;
+    assert_eq!(weight_of(&host, "acct_bad"), 90);
+    assert_eq!(cpr(&host, "acct_bad"), set(&[MAIN, OTHER]));
+    let (_, view) = peer
+        .api("GET", "api/probe/groups", "", None, &mut host)
+        .await;
+    let change = &view["status"]["changes"][0];
+    assert_eq!(change["weight_from"], 1);
+    assert_eq!(change["weight_to"], 90);
+
+    // 2. acct_bad 离开带权重规则进入无权重的异常组（degraded）：保持当前权重 90 不变
+    confirm(&mut peer, &mut host, "acct_bad", "degraded").await;
+    peer.reconcile(&mut host).await;
+    assert_eq!(weight_of(&host, "acct_bad"), 90);
+    assert_eq!(cpr(&host, "acct_bad"), set(&[BAD, OTHER]));
+
+    // 3. 把规则 1（权重 50）调到规则 0 前面；随后切换到另一个同样命中多规则的场景，验证顺序改变后新顺序生效
+    let (status, _) = save(
+        &mut peer,
+        &mut host,
+        json!({"enabled": true, "rules": [
+            {"id": main_id, "group_id": MAIN, "levels": ["ok"], "weight": 50},
+            {"id": team_id, "name": "Team 主力", "color": "#22C55EFF", "levels": ["ok"], "plans": ["team"], "weight": 90},
+            {"id": bad_id, "group_id": BAD, "levels": ["suspect", "degraded"]},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    confirm(&mut peer, &mut host, "acct_bad", "ok").await;
+    peer.reconcile(&mut host).await;
+    assert_eq!(weight_of(&host, "acct_bad"), 50);
+
+    // 4. 在同一条获胜带权重规则内部状态变化（如 suspect -> degraded），不覆盖管理员在 CPR 里手动调高的权重
+    let (status, _) = save(
+        &mut peer,
+        &mut host,
+        json!({"enabled": true, "rules": [
+            {"id": bad_id, "group_id": BAD, "levels": ["suspect", "degraded"], "weight": 20},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    health(&mut host, "acct_ok", "suspect");
+    drop(peer);
+    let mut peer = Peer::start(admin_config()).await;
+    peer.reconcile(&mut host).await;
+    assert_eq!(weight_of(&host, "acct_ok"), 20);
+    host.cpr_account_weights.insert("acct_ok".into(), 65);
+    confirm(&mut peer, &mut host, "acct_ok", "degraded").await;
+    peer.reconcile(&mut host).await;
+    assert_eq!(
+        weight_of(&host, "acct_ok"),
+        65,
+        "staying in the same winning rule must not overwrite manual CPR weight edits"
+    );
+}
+
+#[tokio::test]
+async fn existing_group_and_weight_write_in_single_batch_update_and_owned_writes_weight_only() {
+    // 场景 A：现有分组 + 权重必须在同一次 batch-update 写入
+    let mut host = cpr_host();
+    let mut peer = Peer::start(admin_config()).await;
+    let (status, _) = save(
+        &mut peer,
+        &mut host,
+        json!({"enabled": true, "rules": [
+            {"group_id": MAIN, "levels": ["ok"], "weight": 85},
+            {"group_id": BAD, "levels": ["suspect", "degraded"], "weight": 10},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    confirm(&mut peer, &mut host, "acct_bad", "ok").await;
+    peer.reconcile(&mut host).await;
+    assert_eq!(
+        host.cpr_writes,
+        vec![json!({"accountIds": ["acct_bad"], "groupIds": [MAIN, OTHER], "weight": 85})]
+    );
+
+    // 场景 B：纯插件自建分组 + 权重时，batch-update 只传 weight，不传 groupIds
+    let mut host = cpr_host();
+    let mut peer = Peer::start(admin_config()).await;
+    let (status, view) = save(
+        &mut peer,
+        &mut host,
+        json!({"enabled": true, "rules": [
+            {"name": "纯自建权重组", "color": "#22C55EFF", "levels": ["ok"], "weight": 75},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{view}");
+    let owned_id = rule_id(&view, "纯自建权重组");
+    confirm(&mut peer, &mut host, "acct_bad", "ok").await;
+    peer.reconcile(&mut host).await;
+    assert_eq!(members(&host, &owned_id), set(&["acct_bad"]));
+    assert_eq!(
+        host.cpr_writes,
+        vec![json!({"accountIds": ["acct_bad"], "weight": 75})]
+    );
+}
+
+#[tokio::test]
+async fn plan_change_triggers_rule_and_weight_migration_without_verdict_change() {
+    let mut host = cpr_host();
+    host.accounts[0]["plan_type"] = json!("plus");
+    health(&mut host, "acct_ok", "ok");
+    let mut peer = Peer::start(admin_config()).await;
+    let (status, view) = save(
+        &mut peer,
+        &mut host,
+        json!({"enabled": true, "rules": [
+            {"name": "Plus 组", "color": "#22C55EFF", "levels": ["ok"], "plans": ["plus"], "weight": 30},
+            {"group_id": MAIN, "levels": ["ok"], "plans": ["team"], "weight": 95},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{view}");
+    let plus_id = rule_id(&view, "Plus 组");
+    peer.reconcile(&mut host).await;
+    assert!(members(&host, &plus_id).is_empty());
+
+    // acct_ok 判定保持 ok 不变，仅套餐由 plus 升为 team
+    host.accounts[0]["plan_type"] = json!("team");
+    host.groups
+        .get_mut(&plus_id)
+        .unwrap()
+        .1
+        .insert("acct_ok".into());
+    peer.reconcile(&mut host).await;
+
+    assert!(
+        !members(&host, &plus_id).contains("acct_ok"),
+        "leaving plus rule"
+    );
+    assert_eq!(cpr(&host, "acct_ok"), set(&[MAIN, OTHER]));
+    assert_eq!(weight_of(&host, "acct_ok"), 95);
+    let (_, view) = peer
+        .api("GET", "api/probe/groups", "", None, &mut host)
+        .await;
+    let change = &view["status"]["changes"][0];
+    assert_eq!(change["account_id"], "acct_ok");
+    assert_eq!(change["from_plan"], "plus");
+    assert_eq!(change["to_plan"], "team");
+    assert_eq!(change["weight_to"], 95);
+}
+
+#[tokio::test]
+async fn owned_group_ids_and_status_persist_across_restart() {
+    let mut host = cpr_host();
+    let mut peer = Peer::start(admin_config()).await;
+    let (status, view) = save(
+        &mut peer,
+        &mut host,
+        json!({"enabled": true, "rules": [
+            {"name": "测票正常", "color": "#22C55EFF", "levels": ["ok"]},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{view}");
+    let owned_id = rule_id(&view, "测票正常");
+    let owned_cpr_gid = support::plugin_group_id(&owned_id);
+    confirm(&mut peer, &mut host, "acct_bad", "ok").await;
+    peer.reconcile(&mut host).await;
+    drop(peer);
+
+    // 重启后不跑 reconcile，直接读取状态、CPR 分组列表与保存校验
+    let mut peer = Peer::start(admin_config()).await;
+    let (status, view) = peer
+        .api("GET", "api/probe/groups", "", None, &mut host)
+        .await;
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["status"]["changes"][0]["account_id"], "acct_bad");
+    assert_eq!(
+        view["status"]["rules"][&owned_id]["group_id"],
+        owned_cpr_gid
+    );
+
+    let (status, cpr_list) = peer
+        .api("GET", "api/probe/groups/cpr", "", None, &mut host)
+        .await;
+    assert_eq!(status, 200, "{cpr_list}");
+    let owned_entry = cpr_list["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == owned_cpr_gid)
+        .expect("owned group appears in CPR groups");
+    assert_eq!(owned_entry["plugin"], true);
+
+    let (status, err_body) = save(
+        &mut peer,
+        &mut host,
+        json!({"enabled": true, "rules": [
+            {"group_id": owned_cpr_gid, "levels": ["ok"]},
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "owned group forbidden even right after restart: {err_body}"
+    );
+}
+
+#[tokio::test]
+async fn preview_and_manual_sync_align_all_accounts_and_are_idempotent() {
+    let mut host = cpr_host();
+    host.accounts[0]["plan_type"] = json!("team");
+    host.accounts[1]["plan_type"] = json!("plus");
+    host.accounts[2]["plan_type"] = json!("plus");
+    // acct_bad 当前已在隔离组 BAD 与手动组 OTHER，权重被手动设为 42
+    host.cpr_account_weights.insert("acct_bad".into(), 42);
+    host.cpr_account_groups
+        .insert("acct_ok".into(), set(&[BAD, OTHER]));
+    let mut peer = Peer::start(admin_config()).await;
+
+    // 未开启时预览和同步返回 400
+    let (status, _) = peer
+        .api(
+            "POST",
+            "api/probe/groups/preview",
+            "",
+            Some(json!({})),
+            &mut host,
+        )
+        .await;
+    assert_eq!(status, 400);
+
+    // 规则：
+    // 0) 自建分组 "Team 正常" (ok + team, weight 90)
+    // 1) 现有分组 MAIN (ok, weight 60)
+    // 2) 现有分组 BAD (suspect/degraded, 无权重：离开或命中不改权重)
+    let (status, view) = save(
+        &mut peer,
+        &mut host,
+        json!({"enabled": true, "rules": [
+            {"name": "Team 正常", "color": "#22C55EFF", "levels": ["ok"], "plans": ["team"], "weight": 90},
+            {"group_id": MAIN, "levels": ["ok"], "weight": 60},
+            {"group_id": BAD, "levels": ["suspect", "degraded"]},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{view}");
+    let team_id = rule_id(&view, "Team 正常");
+
+    // 预览只读，不产生任何成员或权重写入
+    let (status, preview) = peer
+        .api(
+            "POST",
+            "api/probe/groups/preview",
+            "",
+            Some(json!({})),
+            &mut host,
+        )
+        .await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["total_accounts"], 3);
+    assert_eq!(preview["affected_accounts"], 1);
+    assert_eq!(preview["add_count"], 2); // acct_ok 加入 Team 正常 + MAIN
+    assert_eq!(preview["remove_count"], 1); // acct_ok 移出 BAD
+    assert_eq!(preview["weight_change_count"], 1); // acct_ok 权重 1 -> 90
+    assert!(members(&host, &team_id).is_empty());
+    assert!(host.cpr_writes.is_empty());
+
+    // 立即同步：一次性对齐所有支持探测账号，保留手动分组 OTHER、保留未命中带权重规则账号（acct_bad）的权重 42、忽略 acct_key
+    let (status, synced) = peer
+        .api(
+            "POST",
+            "api/probe/groups/sync",
+            "",
+            Some(json!({})),
+            &mut host,
+        )
+        .await;
+    assert_eq!(status, 200, "{synced}");
+    assert_eq!(synced["affected_accounts"], 1);
+    assert_eq!(members(&host, &team_id), set(&["acct_ok"]));
+    assert_eq!(cpr(&host, "acct_ok"), set(&[MAIN, OTHER]));
+    assert_eq!(weight_of(&host, "acct_ok"), 90);
+    assert_eq!(cpr(&host, "acct_bad"), set(&[BAD, OTHER]));
+    assert_eq!(
+        weight_of(&host, "acct_bad"),
+        42,
+        "unweighted rule keeps current CPR weight"
+    );
+    assert_eq!(
+        cpr(&host, "acct_key"),
+        set(&[MAIN]),
+        "unsupported account untouched"
+    );
+    assert_eq!(synced["view"]["status"]["changes"][0]["source"], "manual");
+    assert_eq!(synced["view"]["status"]["changes"][0]["weight_to"], 90);
+
+    // 幂等验证：立即再次预览应无任何待变更项；随后跑后台 reconcile 也不重复写入
+    let (status, preview2) = peer
+        .api(
+            "POST",
+            "api/probe/groups/preview",
+            "",
+            Some(json!({})),
+            &mut host,
+        )
+        .await;
+    assert_eq!(status, 200, "{preview2}");
+    assert_eq!(preview2["affected_accounts"], 0);
+    let writes_before = host.cpr_writes.len();
+    peer.reconcile(&mut host).await;
+    assert_eq!(host.cpr_writes.len(), writes_before);
+}

@@ -21,6 +21,8 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 const TIMEOUT_MS: u64 = 20_000;
 const PAGE_SIZE: u32 = 200;
 const MAX_PAGES: u32 = 100;
+/// 宿主 batch-update 单次上限是 1000，留余量
+const BATCH_UPDATE_CHUNK: usize = 500;
 
 const ACCOUNTS: &str = "/api/admin/accounts";
 const ACCOUNT_DETAIL: &str = "/api/admin/accounts/detail";
@@ -28,16 +30,6 @@ const GROUPS: &str = "/api/admin/account-groups/options";
 const BATCH_UPDATE: &str = "/api/admin/accounts/batch-update";
 const OAUTH_START: &str = "/api/admin/accounts/oauth/start";
 const OAUTH_COMPLETE: &str = "/api/admin/accounts/oauth/complete";
-
-/// CPR 账号分组摘要（用于校验导入时所选分组）
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct GroupSummary {
-    pub id: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-}
 
 /// 账号所属的 CPR 分组引用（来自管理接口）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,11 +54,12 @@ pub struct AccountProxyRecord {
     pub endpoint: Option<String>,
 }
 
-/// 账号在 CPR 管理接口中的代理绑定与分组元数据
+/// 账号在 CPR 管理接口中的代理绑定、分组与权重元数据
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountAdminMeta {
     pub proxy: AccountProxyRecord,
     pub groups: Vec<AccountGroupRef>,
+    pub weight: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +72,8 @@ struct AccountListItem {
     outbound_proxy_endpoint: Option<String>,
     #[serde(default)]
     groups: Vec<AccountGroupRef>,
+    #[serde(default)]
+    weight: Option<u16>,
 }
 
 impl AccountListItem {
@@ -111,6 +106,7 @@ impl AccountListItem {
         AccountAdminMeta {
             proxy: AccountProxyRecord { proxy_id, endpoint },
             groups,
+            weight: self.weight,
         }
     }
 }
@@ -326,11 +322,11 @@ impl<'a> Admin<'a> {
     ///
     /// # Errors
     /// 管理接口失败或分组太多时返回原因
-    pub async fn groups(&self) -> Result<Vec<GroupSummary>, String> {
+    pub async fn groups(&self) -> Result<Vec<AccountGroupRef>, String> {
         let mut out = Vec::new();
         for page in 1..=MAX_PAGES {
             let query = format!("page={page}&pageSize={PAGE_SIZE}");
-            let p: Page<GroupSummary> = self.call("GET", GROUPS, &query, None).await?;
+            let p: Page<AccountGroupRef> = self.call("GET", GROUPS, &query, None).await?;
             let n = p.items.len();
             out.extend(p.items);
             if n < PAGE_SIZE as usize || page >= p.page.total_pages {
@@ -340,7 +336,7 @@ impl<'a> Admin<'a> {
         Err("CPR 里的分组太多，读不完".into())
     }
 
-    /// 批量更新账号的代理绑定、启停状态和（或）分组成员（`POST /api/admin/accounts/batch-update`）
+    /// 批量更新账号的代理绑定、启停状态、分组成员和（或）调度权重（`POST /api/admin/accounts/batch-update`）
     ///
     /// # Errors
     /// 管理接口失败时返回原因
@@ -350,21 +346,30 @@ impl<'a> Admin<'a> {
         outbound_proxy_id: Option<&str>,
         enabled: Option<bool>,
         group_ids: Option<&[String]>,
+        weight: Option<u16>,
     ) -> Result<(), String> {
-        let mut body = serde_json::Map::new();
-        body.insert("accountIds".to_owned(), json!(account_ids));
-        if let Some(proxy_id) = outbound_proxy_id {
-            body.insert("outboundProxyId".to_owned(), json!(proxy_id));
+        if account_ids.is_empty() {
+            return Ok(());
         }
-        if let Some(enabled) = enabled {
-            body.insert("enabled".to_owned(), json!(enabled));
+        for chunk in account_ids.chunks(BATCH_UPDATE_CHUNK) {
+            let mut body = serde_json::Map::new();
+            body.insert("accountIds".to_owned(), json!(chunk));
+            if let Some(proxy_id) = outbound_proxy_id {
+                body.insert("outboundProxyId".to_owned(), json!(proxy_id));
+            }
+            if let Some(enabled) = enabled {
+                body.insert("enabled".to_owned(), json!(enabled));
+            }
+            if let Some(group_ids) = group_ids {
+                body.insert("groupIds".to_owned(), json!(group_ids));
+            }
+            if let Some(weight) = weight {
+                body.insert("weight".to_owned(), json!(weight));
+            }
+            let _: Value = self
+                .call("POST", BATCH_UPDATE, "", Some(Value::Object(body)))
+                .await?;
         }
-        if let Some(group_ids) = group_ids {
-            body.insert("groupIds".to_owned(), json!(group_ids));
-        }
-        let _: Value = self
-            .call("POST", BATCH_UPDATE, "", Some(Value::Object(body)))
-            .await?;
         Ok(())
     }
 
@@ -377,7 +382,7 @@ impl<'a> Admin<'a> {
         account_id: &str,
         group_ids: &[String],
     ) -> Result<(), String> {
-        self.batch_update_accounts(&[account_id.to_owned()], None, None, Some(group_ids))
+        self.batch_update_accounts(&[account_id.to_owned()], None, None, Some(group_ids), None)
             .await
     }
 
@@ -475,6 +480,7 @@ mod tests {
             "id": "a1",
             "outboundProxyId": " p1 ",
             "outboundProxyEndpoint": "socks5h://u:p@127.0.0.1:1080",
+            "weight": 80,
             "groups": [
                 { "id": " grp_1 ", "name": " 主力池 ", "color": " #22C55EFF ", "enabled": true },
                 { "id": "grp_1", "name": "重复项", "color": "#000000", "enabled": false },
@@ -504,6 +510,7 @@ mod tests {
                         enabled: false,
                     },
                 ],
+                weight: Some(80),
             }
         );
 
@@ -521,6 +528,7 @@ mod tests {
                     endpoint: Some("http://192.0.2.1:7890".into()),
                 },
                 groups: Vec::new(),
+                weight: None,
             }
         );
 
@@ -538,6 +546,7 @@ mod tests {
                     endpoint: None,
                 },
                 groups: Vec::new(),
+                weight: None,
             }
         );
     }

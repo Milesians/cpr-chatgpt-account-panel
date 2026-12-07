@@ -61,9 +61,10 @@ pub struct FakeHost {
     pub groups: BTreeMap<String, (String, BTreeSet<String>)>,
     /// CPR 里管理员已有的分组名
     pub taken_group_names: Vec<String>,
-    /// 假的 CPR 管理接口（经 `host.http.dispatch`）：分组、账号所在分组、是否拒绝插件、收到的写入
+    /// 假的 CPR 管理接口（经 `host.http.dispatch`）：分组、账号所在分组、权重、是否拒绝插件、收到的写入
     pub cpr_groups: Vec<Value>,
     pub cpr_account_groups: BTreeMap<String, BTreeSet<String>>,
+    pub cpr_account_weights: BTreeMap<String, u16>,
     pub cpr_admin_denied: bool,
     pub cpr_writes: Vec<Value>,
     pub cpr_admin_calls: Vec<String>,
@@ -134,8 +135,22 @@ impl FakeHost {
             .map(|(v, _)| v)
     }
 
+    fn all_cpr_groups(&self) -> Vec<Value> {
+        let mut out = self.cpr_groups.clone();
+        for (key, (name, _)) in &self.groups {
+            if key == "probe" {
+                continue;
+            }
+            let gid = plugin_group_id(key);
+            if !out.iter().any(|g| g["id"] == gid.as_str()) {
+                out.push(json!({"id": gid, "name": name, "color": "#22C55EFF", "enabled": true}));
+            }
+        }
+        out
+    }
+
     fn cpr_group(&self, id: &str) -> Option<Value> {
-        self.cpr_groups.iter().find(|g| g["id"] == id).cloned()
+        self.all_cpr_groups().into_iter().find(|g| g["id"] == id)
     }
 
     fn cpr_admin(&mut self, params: &Value, payload: &[u8]) -> (u16, Value) {
@@ -161,7 +176,7 @@ impl FakeHost {
         let ok = |data: Value| (200, json!({"code":200,"message":"ok","data":data}));
         match (method.as_str(), path.as_str()) {
             ("GET", "/api/admin/account-groups/options") => ok(
-                json!({"items": self.cpr_groups, "page": {"totalPages": 1}, "configRevision": 1}),
+                json!({"items": self.all_cpr_groups(), "page": {"totalPages": 1}, "configRevision": 1}),
             ),
             ("GET", "/api/admin/accounts") => {
                 assert!(url.contains("provider=openai"));
@@ -170,14 +185,30 @@ impl FakeHost {
                     .iter()
                     .map(|a| {
                         let id = a["account_id"].as_str().unwrap();
-                        let groups: Vec<Value> = self
+                        let mut seen = BTreeSet::new();
+                        let mut groups: Vec<Value> = self
                             .cpr_account_groups
                             .get(id)
                             .into_iter()
                             .flatten()
+                            .filter(|g| seen.insert((*g).clone()))
                             .filter_map(|g| self.cpr_group(g))
                             .collect();
-                        json!({"id": id, "name": a["name"], "provider": "openai", "groups": groups})
+                        for (key, (name, members)) in &self.groups {
+                            if key != "probe" && members.contains(id) {
+                                let gid = plugin_group_id(key);
+                                if seen.insert(gid.clone()) {
+                                    groups.push(json!({
+                                        "id": gid,
+                                        "name": name,
+                                        "color": "#22C55EFF",
+                                        "enabled": true,
+                                    }));
+                                }
+                            }
+                        }
+                        let weight = self.cpr_account_weights.get(id).copied().unwrap_or(1);
+                        json!({"id": id, "name": a["name"], "provider": "openai", "groups": groups, "weight": weight})
                     })
                     .collect();
                 ok(json!({"items": items, "page": {"totalPages": 1}}))
@@ -190,27 +221,67 @@ impl FakeHost {
                     .keys()
                     .map(String::as_str)
                     .collect();
-                assert_eq!(
-                    keys,
-                    BTreeSet::from(["accountIds", "groupIds"]),
-                    "only groups are written"
+                let allowed = BTreeSet::from(["accountIds", "groupIds", "weight"]);
+                assert!(
+                    keys.is_subset(&allowed) && keys.contains("accountIds") && keys.len() >= 2,
+                    "unexpected batch-update keys: {body}"
                 );
                 self.cpr_writes.push(body.clone());
-                let groups: BTreeSet<String> = body["groupIds"]
+                let account_ids: Vec<String> = body["accountIds"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .map(|g| g.as_str().unwrap().to_owned())
+                    .map(|id| id.as_str().unwrap().to_owned())
                     .collect();
-                if groups.iter().any(|g| self.cpr_group(g).is_none()) {
-                    return (
-                        404,
-                        json!({"code":404,"message":"account group not found","data":null}),
-                    );
+                if let Some(group_val) = body.get("groupIds") {
+                    let groups: BTreeSet<String> = group_val
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|g| g.as_str().unwrap().to_owned())
+                        .collect();
+                    if groups.iter().any(|g| self.cpr_group(g).is_none()) {
+                        return (
+                            404,
+                            json!({"code":404,"message":"account group not found","data":null}),
+                        );
+                    }
+                    let owned_ids: BTreeSet<String> = self
+                        .groups
+                        .keys()
+                        .filter(|k| k.as_str() != "probe")
+                        .map(|k| plugin_group_id(k))
+                        .collect();
+                    let non_owned: BTreeSet<String> = groups
+                        .iter()
+                        .filter(|g| !owned_ids.contains(*g))
+                        .cloned()
+                        .collect();
+                    for id in &account_ids {
+                        self.cpr_account_groups
+                            .insert(id.clone(), non_owned.clone());
+                    }
+                    for (key, (_, members)) in &mut self.groups {
+                        if key == "probe" {
+                            continue;
+                        }
+                        let gid = plugin_group_id(key);
+                        for id in &account_ids {
+                            if groups.contains(&gid) {
+                                members.insert(id.clone());
+                            } else {
+                                members.remove(id);
+                            }
+                        }
+                    }
                 }
-                for id in body["accountIds"].as_array().unwrap() {
-                    self.cpr_account_groups
-                        .insert(id.as_str().unwrap().to_owned(), groups.clone());
+                if let Some(weight_val) = body.get("weight") {
+                    let w = weight_val.as_u64().expect("weight must be integer");
+                    assert!((1..=100).contains(&w), "weight out of range: {w}");
+                    let w = u16::try_from(w).unwrap();
+                    for id in &account_ids {
+                        self.cpr_account_weights.insert(id.clone(), w);
+                    }
                 }
                 ok(json!({"accountIds": body["accountIds"], "configRevision": 2}))
             }

@@ -30,6 +30,7 @@ use crate::probe::verdict::{Level, UpstreamError, Verdict};
 const SETTINGS: &str = "settings";
 const SCHEDULES: &str = "schedules";
 const GROUPS: &str = "groups";
+const GROUPS_STATE: &str = "groups_state";
 const HISTORY: &str = "history";
 const RUNS: &str = "runs";
 
@@ -212,6 +213,9 @@ struct History {
     /// 自动分组上次按哪个当前判定调整过；没有表示还没记下起点
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grouped_level: Option<Level>,
+    /// 自动分组上次按哪个账号类型调整过；旧版数据为空，读取时按当前类型平滑补记
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grouped_plan: Option<String>,
     /// 自动测票正因为账号本身的问题受阻（只记在测票的历史里）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blocked: Option<Blocked>,
@@ -480,6 +484,46 @@ pub async fn group_config(
     })
 }
 
+/// 读自动分组运行状态（自建分组 ID、最近状态与变更记录）
+///
+/// # Errors
+/// 回调失败时返回错误
+pub async fn group_runtime_state(
+    host: &HostClient,
+) -> Result<(crate::probe::groups::GroupRuntimeState, Option<u64>), PluginFault> {
+    Ok(match host::state_get(host, SETTINGS, GROUPS_STATE).await? {
+        Some(record) => (
+            serde_json::from_value(record.value).unwrap_or_default(),
+            Some(record.version),
+        ),
+        None => (crate::probe::groups::GroupRuntimeState::default(), None),
+    })
+}
+
+/// 保存自动分组运行状态，并发冲突时重读合并并重试
+///
+/// # Errors
+/// 回调失败或一直冲突时返回错误
+pub async fn save_group_runtime_state(
+    host: &HostClient,
+    state: &crate::probe::groups::GroupRuntimeState,
+) -> Result<(), PluginFault> {
+    for _ in 0..5 {
+        let (existing, version) = group_runtime_state(host).await?;
+        let mut merged = state.clone();
+        merged.owned_group_ids.extend(existing.owned_group_ids);
+        match host::state_put(host, SETTINGS, GROUPS_STATE, encode(&merged)?, version).await {
+            Ok(_) => return Ok(()),
+            Err(error) if error.code == ErrorCode::Conflict => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(PluginFault::new(
+        ErrorCode::Conflict,
+        "分组运行状态被同时修改，请重试",
+    ))
+}
+
 /// 改自动分组设置；`change` 拒绝时不写入，并发修改时重读再改
 ///
 /// # Errors
@@ -739,34 +783,40 @@ pub(crate) async fn enqueue_auto_login_notice(
     ))
 }
 
-/// 账号测票的当前判定，和自动分组上次按哪个判定调整过
+/// 账号测票的当前判定，以及自动分组上次按哪个（判定, 账号类型）调整过
 ///
 /// # Errors
 /// 回调失败时返回错误
-pub async fn group_levels(
+pub async fn group_snapshot(
     host: &HostClient,
     account_id: &str,
-) -> Result<(Level, Option<Level>), PluginFault> {
+) -> Result<(Level, Option<Level>, Option<String>), PluginFault> {
     let (history, _) = history_record(host, account_id, Method::Turnstate).await?;
-    Ok((history.health_view().health.level, history.grouped_level))
+    Ok((
+        history.health_view().health.level,
+        history.grouped_level,
+        history.grouped_plan,
+    ))
 }
 
-/// 记下自动分组已按 `level` 调整过（或以它为起点）
+/// 记下自动分组已按 `(level, plan)` 调整过（或以它为起点）
 ///
 /// # Errors
 /// 回调失败或一直冲突时返回错误
-pub async fn set_grouped_level(
+pub async fn set_grouped_snapshot(
     host: &HostClient,
     account_id: &str,
     level: Level,
+    plan: &str,
 ) -> Result<(), PluginFault> {
     let key = history_key(account_id, Method::Turnstate);
     for _ in 0..5 {
         let (mut history, version) = history_record(host, account_id, Method::Turnstate).await?;
-        if history.grouped_level == Some(level) {
+        if history.grouped_level == Some(level) && history.grouped_plan.as_deref() == Some(plan) {
             return Ok(());
         }
         history.grouped_level = Some(level);
+        history.grouped_plan = Some(plan.to_owned());
         let mut expired = Vec::new();
         match put_history(host, &key, &mut history, version, &mut expired).await {
             Ok(()) => return delete_runs(host, expired).await,

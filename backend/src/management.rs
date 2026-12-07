@@ -81,7 +81,8 @@ async fn route(app: &App, call: &TypedCall<ManagementRequest>) -> Result<Value, 
         return Err(ApiError::invalid("请求正文太大"));
     }
     if call.request.path.starts_with(login::PREFIX) {
-        return login::handle(&app.login, &app.probe.plugin_group_ids(), call).await;
+        let forbidden = app.probe.load_plugin_group_ids(&call.host).await;
+        return login::handle(&app.login, &forbidden, call).await;
     }
     let host = &call.host;
     let query = parse_query(&call.request.query);
@@ -94,7 +95,8 @@ async fn route(app: &App, call: &TypedCall<ManagementRequest>) -> Result<Value, 
             .await
         }
         ("POST", "api/accounts/batch-update") => {
-            batch_update_accounts(host, &app.probe.plugin_group_ids(), api::decode(call)?).await
+            let forbidden = app.probe.load_plugin_group_ids(host).await;
+            batch_update_accounts(host, &forbidden, api::decode(call)?).await
         }
         ("GET", "api/usage") => {
             let days = query
@@ -500,6 +502,7 @@ async fn batch_update_accounts(
                     outbound_proxy_id.as_deref(),
                     req.enabled,
                     None,
+                    None,
                 )
                 .await
                 .map_err(|msg| ApiError::new(502, "admin_failed", msg))?;
@@ -511,6 +514,7 @@ async fn batch_update_accounts(
                     outbound_proxy_id.as_deref(),
                     req.enabled,
                     Some(target_groups),
+                    None,
                 )
                 .await
                 .map_err(|msg| ApiError::new(502, "admin_failed", msg))?;
@@ -528,6 +532,7 @@ async fn batch_update_accounts(
                 &account_ids,
                 outbound_proxy_id.as_deref(),
                 req.enabled,
+                None,
                 None,
             )
             .await

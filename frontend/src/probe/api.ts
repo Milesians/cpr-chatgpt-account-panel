@@ -281,6 +281,8 @@ export interface GroupRule {
   levels: Level[]
   /** 账号类型（套餐，小写；没有套餐是 unknown）；不填表示不限 */
   plans?: string[]
+  /** 命中规则时写入 CPR 的账号调度权重（1–100）；为空表示不调整权重 */
+  weight?: number
 }
 
 export interface GroupRuleStatus {
@@ -298,7 +300,7 @@ export interface GroupsView {
   plans: string[]
 }
 
-/** 一次按判定变化做的调整 */
+/** 一次自动或手动同步做的调整 */
 export interface GroupChange {
   account_id: string
   from: Level
@@ -306,6 +308,41 @@ export interface GroupChange {
   at_ms: number
   added: string[]
   removed: string[]
+  from_plan?: string
+  to_plan?: string
+  source?: 'auto' | 'manual'
+  weight_from?: number
+  weight_to?: number
+}
+
+export interface GroupSyncPreviewItem {
+  account_id: string
+  level: Level
+  plan: string
+  added: string[]
+  removed: string[]
+  weight_from?: number
+  weight_to?: number
+}
+
+export interface GroupSyncPreview {
+  total_accounts: number
+  affected_accounts: number
+  add_count: number
+  remove_count: number
+  weight_change_count: number
+  warnings: string[]
+  items: GroupSyncPreviewItem[]
+}
+
+export interface GroupSyncResult {
+  total_accounts: number
+  affected_accounts: number
+  add_count: number
+  remove_count: number
+  weight_change_count: number
+  warnings: string[]
+  view: GroupsView
 }
 
 export interface CprGroup {
@@ -334,6 +371,8 @@ export const api = {
   testTelegram: () => call<{ sent: boolean }>('POST', 'api/probe/telegram/test', undefined, {}),
   groups: () => call<GroupsView>('GET', 'api/probe/groups'),
   saveGroups: (enabled: boolean, rules: GroupRule[]) => call<GroupsView>('POST', 'api/probe/groups', undefined, { enabled, rules }),
+  previewGroups: () => call<GroupSyncPreview>('POST', 'api/probe/groups/preview', undefined, {}),
+  syncGroups: () => call<GroupSyncResult>('POST', 'api/probe/groups/sync', undefined, {}),
   cprGroups: () => call<{ groups: CprGroup[] }>('GET', 'api/probe/groups/cpr'),
 }
 

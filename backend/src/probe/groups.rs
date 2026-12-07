@@ -1,17 +1,18 @@
-//! 自动分组：账号的测票当前判定（连续 3 次确认的那个）变化时调整 CPR 分组成员
+//! 自动分组：按账号的测票当前判定和账号类型，增量或手动全量调整 CPR 分组成员与账号权重
 //!
-//! 只在判定变化时动（用户 2026-11-02）：每个账号记下自动分组上次按哪个判定调整过；判定变了，
-//! 只对这个账号按“旧判定 → 新判定”做最小改动：新判定符合、旧判定不符合的组加进去，旧判定符合、
-//! 新判定不符合的组移出去，其余一概不动。不做全量核对，不纠正 CPR 里的手动改动；保存设置、
-//! 删除规则都不改成员。第一次看到某个账号、或从关闭切到开启时，只记下当前判定作为起点。
+//! 后台自动同步只在 `(判定, 账号类型)` 变化时动（用户 2026-11-02）：每个账号记下上次按哪个
+//! `(判定, 账号类型)` 调整过；变化时只对这个账号做最小改动：新条件符合、旧条件不符合的组加进去，
+//! 旧条件符合、新条件不符合的组移出去，其余分组保留。命中设置了权重的规则时，按规则列表顺序取第一条
+//! 命中的规则写入 CPR 账号调度权重（1–100）；若切换到新的带权重规则则更新权重，离开规则且未命中其他
+//! 带权重规则时保持当前权重不变。手动点击“预览并立即同步”时则按当前现状一次性对齐全部账号。
 //!
 //! 两种目标分组：
 //! - 插件新建的分组：插件 SDK 只允许插件改自己建的分组（按 resource_key）。分组名和颜色只在第一次
 //!   创建时使用，之后在 CPR 的分组管理里改；管理员删掉分组后下次调整时重建。
-//! - CPR 现有分组：SDK 改不了，经 CPR 管理员接口（[`crate::probe::admin`]）读账号现在所在的全部分组，
+//! - CPR 现有分组：SDK 改不了，经 CPR 管理员接口（[`crate::admin`]）读账号现在所在的全部分组，
 //!   加上或去掉这条规则的分组后整体写回（CPR 只支持整体替换）。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use gateway_plugin_sdk::{
@@ -24,13 +25,15 @@ use gateway_plugin_sdk::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::admin::{AccountAdminMeta, AccountGroupRef, Admin};
 use crate::clock::now_ms;
-use crate::probe::admin::{Admin, GroupRef};
 use crate::probe::runner::{Runner, supported};
 use crate::probe::store;
 use crate::probe::verdict::{Level, one_line};
 
 pub const MAX_RULES: usize = 8;
+pub const MIN_WEIGHT: u16 = 1;
+pub const MAX_WEIGHT: u16 = 100;
 /// 宿主单次增删上限
 const CHUNK: usize = 200;
 const RULE_PREFIX: &str = "auto-";
@@ -68,6 +71,9 @@ pub struct GroupRule {
     /// 账号类型（CPR 给的套餐，小写，没有套餐是 `unknown`）；空表示不限（用户 2026-11-02）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plans: Vec<String>,
+    /// 命中规则时写入 CPR 的账号调度权重（1–100）；为空表示不调整权重
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u16>,
 }
 
 impl GroupRule {
@@ -76,6 +82,19 @@ impl GroupRule {
         level.is_some_and(|l| self.levels.contains(l))
             && (self.plans.is_empty() || plan.is_some_and(|p| self.plans.iter().any(|x| x == p)))
     }
+}
+
+/// 按规则列表顺序返回第一条带权重且命中的规则 `(rule_id, weight)`
+fn winning_weight_rule<'a>(
+    rules: &'a [GroupRule],
+    level: &Level,
+    plan: &str,
+) -> Option<(&'a str, u16)> {
+    rules.iter().find_map(|r| {
+        r.weight
+            .filter(|_| r.admits(Some(level), Some(plan)))
+            .map(|w| (r.id.as_str(), w))
+    })
 }
 
 /// 账号类型：CPR 给的套餐，小写；没有就是 `unknown`
@@ -115,6 +134,9 @@ pub struct RuleInput {
     /// 不填或为空表示不限账号类型
     #[serde(default)]
     pub plans: Vec<String>,
+    /// 可选的 CPR 账号调度权重（1–100）
+    #[serde(default)]
+    pub weight: Option<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -124,55 +146,142 @@ pub struct ConfigInput {
     pub rules: Vec<RuleInput>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RuleStatus {
     /// CPR 里的分组 ID 和当前名称（可能已在 CPR 改名）
     pub group_id: String,
     pub group_name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-/// 最近一次按判定变化调整的结果
-#[derive(Debug, Clone, Serialize)]
+/// 最近一次自动或手动同步的调整结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Change {
     pub account_id: String,
     pub from: Level,
     pub to: Level,
     pub at_ms: i64,
     /// 加进去和移出去的分组名
+    #[serde(default)]
     pub added: Vec<String>,
+    #[serde(default)]
     pub removed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_plan: Option<String>,
+    /// `"auto"` 或 `"manual"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_from: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_to: Option<u16>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Status {
     /// 上次调整（或核对起点）的时间
     pub synced_ms: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub rules: BTreeMap<String, RuleStatus>,
     /// 最近的调整，新的在前，最多 20 条
     pub changes: Vec<Change>,
 }
 
+/// 持久化到私有状态 `settings/groups_state` 的运行状态
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupRuntimeState {
+    pub owned_group_ids: BTreeSet<String>,
+    pub status: Status,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncPreviewItem {
+    pub account_id: String,
+    pub level: Level,
+    pub plan: String,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight_from: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight_to: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncPreview {
+    pub total_accounts: usize,
+    pub affected_accounts: usize,
+    pub add_count: usize,
+    pub remove_count: usize,
+    pub weight_change_count: usize,
+    pub warnings: Vec<String>,
+    pub items: Vec<SyncPreviewItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncResult {
+    pub total_accounts: usize,
+    pub affected_accounts: usize,
+    pub add_count: usize,
+    pub remove_count: usize,
+    pub weight_change_count: usize,
+    pub warnings: Vec<String>,
+}
+
+pub struct SyncError {
+    pub invalid: bool,
+    pub message: String,
+}
+
+impl SyncError {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            invalid: true,
+            message: message.into(),
+        }
+    }
+
+    fn upstream(message: impl Into<String>) -> Self {
+        Self {
+            invalid: false,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<PluginFault> for SyncError {
+    fn from(error: PluginFault) -> Self {
+        Self::upstream(host_message(&error))
+    }
+}
+
 const MAX_CHANGES: usize = 20;
 
 #[derive(Default)]
 struct State {
+    hydrated: bool,
     /// 插件新建的分组在 CPR 里的 ID，不能再被选作现有分组
     owned_group_ids: BTreeSet<String>,
-    /// 启动后核对过所有账号没有（补上插件不在时的判定变化、给新账号记起点）
+    /// 启动后核对过所有账号没有（补上插件不在时的判定/套餐变化、给新账号记起点）
     scanned: bool,
     /// 上次调整失败、下一轮再试的账号
     retry: BTreeSet<String>,
+    /// 上次看到每个支持探测账号的账号类型，用于感知套餐变化与新加入账号
+    last_plans: HashMap<String, String>,
     status: Status,
 }
 
 #[derive(Default)]
 pub struct Groups {
     state: Mutex<State>,
-    /// 同一时间只有一次同步（维护和保存设置可能同时触发）
+    /// 同一时间只有一次同步（维护、保存设置、手动同步可能同时触发）
     sync: tokio::sync::Mutex<()>,
 }
 
@@ -213,7 +322,7 @@ fn new_rule_id() -> Result<String, String> {
 /// 页面提交时需要的 CPR 现状
 pub struct Existing<'a> {
     /// CPR 里的分组；只有提交里有现有分组规则时才读
-    pub groups: Option<&'a [GroupRef]>,
+    pub groups: Option<&'a [AccountGroupRef]>,
     /// 不能选的分组：插件自己维护成员的那些
     pub forbidden: &'a BTreeSet<String>,
 }
@@ -234,6 +343,12 @@ pub fn apply_input(
     let mut targets = BTreeSet::new();
     let mut rules = Vec::with_capacity(input.rules.len());
     for rule in input.rules {
+        if rule
+            .weight
+            .is_some_and(|w| !(MIN_WEIGHT..=MAX_WEIGHT).contains(&w))
+        {
+            return Err(format!("账号权重必须在 {MIN_WEIGHT} 到 {MAX_WEIGHT} 之间"));
+        }
         let mut levels: Vec<Level> = rule.levels;
         levels.sort();
         levels.dedup();
@@ -321,6 +436,7 @@ pub fn apply_input(
             color,
             levels,
             plans,
+            weight: rule.weight,
         });
     }
     Ok(GroupConfig {
@@ -342,26 +458,30 @@ fn host_message(error: &PluginFault) -> String {
     }
 }
 
-/// 一个账号的判定变化
+/// 一个账号的判定或套餐变化
 struct Transition {
     account_id: String,
     from: Level,
     to: Level,
-    plan: String,
+    from_plan: String,
+    to_plan: String,
+    target_weight: Option<(String, u16)>,
 }
 
 impl Transition {
     /// 这条规则对这个账号要做的：`Some(true)` 加进去，`Some(false)` 移出去，`None` 不动
     fn action(&self, rule: &GroupRule) -> Option<bool> {
-        let before = rule.admits(Some(&self.from), Some(&self.plan));
-        let after = rule.admits(Some(&self.to), Some(&self.plan));
+        let before = rule.admits(Some(&self.from), Some(&self.from_plan));
+        let after = rule.admits(Some(&self.to), Some(&self.to_plan));
         (before != after).then_some(after)
     }
 }
 
-/// 调整中可以下一轮重试的失败（宿主或管理接口暂时不可用）；配置问题（重名、分组被删）不重试
-struct Outcome {
-    retry: bool,
+struct SyncAccountPlan {
+    account_id: String,
+    level: Level,
+    plan: String,
+    target_weight: Option<(String, u16)>,
 }
 
 impl Groups {
@@ -376,7 +496,50 @@ impl Groups {
         lock(&self.state).owned_group_ids.clone()
     }
 
-    /// 每轮维护调用：只处理刚测完（和上次失败）的账号；启动后第一次核对全部账号
+    async fn hydrate(&self, host: &HostClient) -> Result<(), PluginFault> {
+        if lock(&self.state).hydrated {
+            return Ok(());
+        }
+        let (persisted, _) = store::group_runtime_state(host).await?;
+        let mut state = lock(&self.state);
+        if !state.hydrated {
+            state.owned_group_ids.extend(persisted.owned_group_ids);
+            if state.status.synced_ms == 0
+                && state.status.rules.is_empty()
+                && state.status.changes.is_empty()
+                && state.status.error.is_none()
+            {
+                state.status = persisted.status;
+            }
+            state.hydrated = true;
+        }
+        Ok(())
+    }
+
+    async fn persist_runtime_state(&self, host: &HostClient) {
+        let snapshot = {
+            let state = lock(&self.state);
+            GroupRuntimeState {
+                owned_group_ids: state.owned_group_ids.clone(),
+                status: state.status.clone(),
+            }
+        };
+        let _ = store::save_group_runtime_state(host, &snapshot).await;
+    }
+
+    /// 先尝试从私有状态恢复插件自建分组 ID，再返回
+    pub async fn load_plugin_group_ids(&self, host: &HostClient) -> BTreeSet<String> {
+        let _ = self.hydrate(host).await;
+        self.plugin_group_ids()
+    }
+
+    /// 先从私有状态恢复最近同步状态和变更记录，再返回
+    pub async fn load_status(&self, host: &HostClient) -> Status {
+        let _ = self.hydrate(host).await;
+        self.status()
+    }
+
+    /// 每轮维护调用：只处理刚测完、套餐刚变或上次失败的账号；启动后第一次核对全部账号
     ///
     /// # Errors
     /// 读设置或历史失败时返回错误；分组操作失败记在状态里
@@ -392,82 +555,152 @@ impl Groups {
         if !config.enabled {
             return Ok(());
         }
-        let (scan_all, retry) = {
+        self.hydrate(host).await?;
+        let (scan_all, retry, prev_plans) = {
             let state = lock(&self.state);
-            (!state.scanned, state.retry.clone())
+            (
+                !state.scanned,
+                state.retry.clone(),
+                state.last_plans.clone(),
+            )
         };
+        let current_plans: HashMap<String, String> = accounts
+            .iter()
+            .filter(|a| supported(a))
+            .map(|a| (a.account_id.clone(), plan_of(a)))
+            .collect();
         let candidates: Vec<&AuthRuntimeAccount> = accounts
             .iter()
             .filter(|a| {
                 supported(a)
                     && (scan_all
                         || finished.contains(&a.account_id)
-                        || retry.contains(&a.account_id))
+                        || retry.contains(&a.account_id)
+                        || prev_plans.get(&a.account_id).map(String::as_str)
+                            != current_plans.get(&a.account_id).map(String::as_str))
             })
             .collect();
         let mut transitions = Vec::new();
         for a in candidates {
-            let (current, applied) = store::group_levels(host, &a.account_id).await?;
-            match applied {
+            let plan = plan_of(a);
+            let (current, applied_level, applied_plan) =
+                store::group_snapshot(host, &a.account_id).await?;
+            match applied_level {
                 // 起点：不调整
-                None => store::set_grouped_level(host, &a.account_id, current).await?,
-                Some(applied) if applied == current => {}
-                Some(applied) => transitions.push(Transition {
-                    account_id: a.account_id.clone(),
-                    from: applied,
-                    to: current,
-                    plan: plan_of(a),
-                }),
+                None => store::set_grouped_snapshot(host, &a.account_id, current, &plan).await?,
+                Some(from_level) => {
+                    // 旧版历史未记录 grouped_plan：按当前类型平滑补记，不误触发迁移
+                    let (from_plan, missing_plan) = match applied_plan {
+                        Some(p) => (p, false),
+                        None => (plan.clone(), true),
+                    };
+                    if from_level == current && from_plan == plan {
+                        if missing_plan {
+                            store::set_grouped_snapshot(host, &a.account_id, current, &plan)
+                                .await?;
+                        }
+                    } else {
+                        let before_w = winning_weight_rule(&config.rules, &from_level, &from_plan);
+                        let after_w = winning_weight_rule(&config.rules, &current, &plan);
+                        let target_weight = match after_w {
+                            Some((rule_id, w)) if before_w != Some((rule_id, w)) => {
+                                Some((rule_id.to_owned(), w))
+                            }
+                            _ => None,
+                        };
+                        transitions.push(Transition {
+                            account_id: a.account_id.clone(),
+                            from: from_level,
+                            to: current,
+                            from_plan,
+                            to_plan: plan,
+                            target_weight,
+                        });
+                    }
+                }
             }
         }
-        lock(&self.state).scanned = true;
-        if transitions.is_empty() {
-            lock(&self.state).retry.clear();
-            return Ok(());
+        {
+            let mut state = lock(&self.state);
+            state.scanned = true;
+            if transitions.is_empty() {
+                state.retry.clear();
+                state.last_plans = current_plans;
+                return Ok(());
+            }
         }
+        let now = now_ms();
         let mut changes: Vec<Change> = transitions
             .iter()
             .map(|t| Change {
                 account_id: t.account_id.clone(),
                 from: t.from,
                 to: t.to,
-                at_ms: now_ms(),
+                at_ms: now,
                 added: Vec::new(),
                 removed: Vec::new(),
+                from_plan: (t.from_plan != t.to_plan).then(|| t.from_plan.clone()),
+                to_plan: (t.from_plan != t.to_plan).then(|| t.to_plan.clone()),
+                source: Some("auto".into()),
+                weight_from: None,
+                weight_to: None,
             })
             .collect();
         let mut statuses = lock(&self.state).status.rules.clone();
         statuses.retain(|id, _| config.rules.iter().any(|r| &r.id == id));
-        let owned = self
+
+        let owned_failed = self
             .apply_owned(host, &config, &transitions, &mut changes, &mut statuses)
             .await;
-        let existing =
-            apply_existing(host, &config, &transitions, &mut changes, &mut statuses).await;
-        let retry = owned.retry || existing.retry;
-        if !retry {
-            for t in &transitions {
-                store::set_grouped_level(host, &t.account_id, t.to).await?;
+        let (cpr_failed, cpr_error) =
+            apply_cpr_updates(host, &config, &transitions, &mut changes, &mut statuses).await;
+
+        let mut failed_accounts = owned_failed;
+        failed_accounts.extend(cpr_failed);
+
+        let mut succeeded_changes = Vec::new();
+        for (i, t) in transitions.iter().enumerate() {
+            if failed_accounts.contains(&t.account_id) {
+                continue;
+            }
+            store::set_grouped_snapshot(host, &t.account_id, t.to, &t.to_plan).await?;
+            let c = &changes[i];
+            if c.from != c.to
+                || !c.added.is_empty()
+                || !c.removed.is_empty()
+                || c.weight_to.is_some()
+            {
+                succeeded_changes.push(c.clone());
             }
         }
-        let mut state = lock(&self.state);
-        state.retry = if retry {
-            transitions.iter().map(|t| t.account_id.clone()).collect()
-        } else {
-            BTreeSet::new()
-        };
-        state.status.synced_ms = now_ms();
-        state.status.rules = statuses;
-        if !retry {
-            for change in changes.into_iter().rev() {
+
+        let mut next_plans = current_plans;
+        for id in &failed_accounts {
+            if let Some(prev) = prev_plans.get(id) {
+                next_plans.insert(id.clone(), prev.clone());
+            } else {
+                next_plans.remove(id);
+            }
+        }
+
+        {
+            let mut state = lock(&self.state);
+            state.retry = failed_accounts;
+            state.last_plans = next_plans;
+            state.status.synced_ms = now;
+            state.status.rules = statuses;
+            state.status.error = cpr_error;
+            for change in succeeded_changes.into_iter().rev() {
                 state.status.changes.insert(0, change);
             }
             state.status.changes.truncate(MAX_CHANGES);
         }
+        self.persist_runtime_state(host).await;
         Ok(())
     }
 
-    /// 保存设置后调用：不改任何成员。从关闭切到开启时，按当前判定重新记起点；
-    /// 确认插件新建的分组存在、读现有分组的名称，结果放进状态
+    /// 保存设置后调用：不改任何成员或权重。从关闭切到开启时，按当前判定与类型重新记起点；
+    /// 确认插件新建的分组存在、读现有分组的名称，结果放进状态并持久化
     ///
     /// # Errors
     /// 读设置或历史失败时返回错误
@@ -479,19 +712,24 @@ impl Groups {
         enabling: bool,
     ) -> Result<(), PluginFault> {
         let _guard = self.sync.lock().await;
+        self.hydrate(host).await?;
         let (config, _) = store::group_config(host).await?;
         if !config.enabled {
             return Ok(());
         }
         if enabling {
             runner.take_turnstate_finished();
+            let mut next_plans = HashMap::new();
             for a in accounts.iter().filter(|a| supported(a)) {
-                let (current, _) = store::group_levels(host, &a.account_id).await?;
-                store::set_grouped_level(host, &a.account_id, current).await?;
+                let plan = plan_of(a);
+                let (current, _, _) = store::group_snapshot(host, &a.account_id).await?;
+                store::set_grouped_snapshot(host, &a.account_id, current, &plan).await?;
+                next_plans.insert(a.account_id.clone(), plan);
             }
             let mut state = lock(&self.state);
             state.scanned = true;
             state.retry.clear();
+            state.last_plans = next_plans;
         }
         let mut statuses = BTreeMap::new();
         for rule in config.rules.iter().filter(|r| r.group_id.is_none()) {
@@ -511,11 +749,396 @@ impl Groups {
                 describe_existing(rule, groups.as_deref(), status);
             }
         }
-        let mut state = lock(&self.state);
-        state.status.rules = statuses;
-        state.status.synced_ms = now_ms();
-        state.status.error = None;
+        {
+            let mut state = lock(&self.state);
+            state.status.rules = statuses;
+            state.status.synced_ms = now_ms();
+            state.status.error = None;
+        }
+        self.persist_runtime_state(host).await;
         Ok(())
+    }
+
+    /// 预览立即同步：只读，按所有支持探测账号当前的 `(判定, 类型)` 对比 CPR 现状算出成员与权重差异
+    ///
+    /// # Errors
+    /// 未开启自动分组、没有规则或调不通 CPR 管理接口时返回错误
+    pub async fn preview_sync(
+        &self,
+        host: &HostClient,
+        accounts: &[AuthRuntimeAccount],
+    ) -> Result<SyncPreview, SyncError> {
+        self.hydrate(host).await?;
+        let (config, _) = store::group_config(host).await?;
+        if !config.enabled {
+            return Err(SyncError::invalid("请先开启并保存自动分组"));
+        }
+        if config.rules.is_empty() {
+            return Err(SyncError::invalid("请先添加并保存至少一条自动分组规则"));
+        }
+        let admin = Admin::new(host);
+        let cpr_groups = admin.groups().await.map_err(SyncError::upstream)?;
+        let meta = admin
+            .openai_account_meta()
+            .await
+            .map_err(SyncError::upstream)?;
+        let saved_statuses = lock(&self.state).status.rules.clone();
+
+        struct ResolvedRule<'a> {
+            rule: &'a GroupRule,
+            cpr_gid: Option<String>,
+            name: String,
+        }
+
+        let mut warnings = Vec::new();
+        let mut resolved = Vec::new();
+        for rule in &config.rules {
+            if let Some(gid) = &rule.group_id {
+                match cpr_groups.iter().find(|g| &g.id == gid) {
+                    Some(group) => resolved.push(ResolvedRule {
+                        rule,
+                        cpr_gid: Some(gid.clone()),
+                        name: group.name.clone(),
+                    }),
+                    None => warnings.push(format!(
+                        "规则“{}”指向的 CPR 分组已不存在，预览与同步将跳过该分组",
+                        rule.name
+                    )),
+                }
+            } else {
+                let status = saved_statuses.get(&rule.id);
+                let live = status
+                    .filter(|s| !s.group_id.is_empty())
+                    .and_then(|s| cpr_groups.iter().find(|g| g.id == s.group_id));
+                if let Some(group) = live {
+                    resolved.push(ResolvedRule {
+                        rule,
+                        cpr_gid: Some(group.id.clone()),
+                        name: group.name.clone(),
+                    });
+                } else if let Some(err) = status.and_then(|s| s.error.as_deref()) {
+                    warnings.push(format!("规则“{}”暂时不可用：{err}", rule.name));
+                } else {
+                    resolved.push(ResolvedRule {
+                        rule,
+                        cpr_gid: None,
+                        name: rule.name.clone(),
+                    });
+                }
+            }
+        }
+
+        let supported_accounts: Vec<&AuthRuntimeAccount> =
+            accounts.iter().filter(|a| supported(a)).collect();
+        let mut items = Vec::new();
+        let mut add_count = 0_usize;
+        let mut remove_count = 0_usize;
+        let mut weight_change_count = 0_usize;
+
+        for a in &supported_accounts {
+            let Some(acct_meta) = meta.get(&a.account_id) else {
+                warnings.push(format!(
+                    "在 CPR 管理接口中未找到账号 {}，已跳过",
+                    a.account_id
+                ));
+                continue;
+            };
+            let (level, _, _) = store::group_snapshot(host, &a.account_id).await?;
+            let plan = plan_of(a);
+            let current_groups: BTreeSet<&str> =
+                acct_meta.groups.iter().map(|g| g.id.as_str()).collect();
+            let mut added = Vec::new();
+            let mut removed = Vec::new();
+
+            for r in &resolved {
+                let should_be_in = r.rule.admits(Some(&level), Some(&plan));
+                let currently_in = r
+                    .cpr_gid
+                    .as_deref()
+                    .is_some_and(|gid| current_groups.contains(gid));
+                if should_be_in && !currently_in {
+                    added.push(r.name.clone());
+                } else if !should_be_in && currently_in {
+                    removed.push(r.name.clone());
+                }
+            }
+
+            let target_w = winning_weight_rule(&config.rules, &level, &plan).map(|(_, w)| w);
+            let (weight_from, weight_to) = match target_w {
+                Some(w) if acct_meta.weight != Some(w) => (acct_meta.weight, Some(w)),
+                _ => (None, None),
+            };
+
+            if !added.is_empty() || !removed.is_empty() || weight_to.is_some() {
+                add_count += added.len();
+                remove_count += removed.len();
+                weight_change_count += usize::from(weight_to.is_some());
+                items.push(SyncPreviewItem {
+                    account_id: a.account_id.clone(),
+                    level,
+                    plan,
+                    added,
+                    removed,
+                    weight_from,
+                    weight_to,
+                });
+            }
+        }
+
+        Ok(SyncPreview {
+            total_accounts: supported_accounts.len(),
+            affected_accounts: items.len(),
+            add_count,
+            remove_count,
+            weight_change_count,
+            warnings,
+            items,
+        })
+    }
+
+    /// 立即同步全部支持探测的账号：按当前 `(判定, 类型)` 补齐或移出规则关联分组，并更新规则权重；
+    /// 手动分组和离开权重规则时的当前权重保留不动，结束后同步推进快照，避免后台重复触发
+    ///
+    /// # Errors
+    /// 未开启自动分组、没有规则或调不通 CPR 管理接口时返回错误
+    pub async fn sync_now(
+        &self,
+        host: &HostClient,
+        accounts: &[AuthRuntimeAccount],
+    ) -> Result<SyncResult, SyncError> {
+        let _guard = self.sync.lock().await;
+        self.hydrate(host).await?;
+        let (config, _) = store::group_config(host).await?;
+        if !config.enabled {
+            return Err(SyncError::invalid("请先开启并保存自动分组"));
+        }
+        if config.rules.is_empty() {
+            return Err(SyncError::invalid("请先添加并保存至少一条自动分组规则"));
+        }
+
+        let supported_accounts: Vec<&AuthRuntimeAccount> =
+            accounts.iter().filter(|a| supported(a)).collect();
+        let mut plans = Vec::with_capacity(supported_accounts.len());
+        let mut current_plans = HashMap::with_capacity(supported_accounts.len());
+        for a in &supported_accounts {
+            let (level, _, _) = store::group_snapshot(host, &a.account_id).await?;
+            let plan = plan_of(a);
+            let target_weight =
+                winning_weight_rule(&config.rules, &level, &plan).map(|(id, w)| (id.to_owned(), w));
+            current_plans.insert(a.account_id.clone(), plan.clone());
+            plans.push(SyncAccountPlan {
+                account_id: a.account_id.clone(),
+                level,
+                plan,
+                target_weight,
+            });
+        }
+
+        let mut warnings = Vec::new();
+        let mut statuses: BTreeMap<String, RuleStatus> = BTreeMap::new();
+        let mut live_owned: Vec<(&GroupRule, String, String)> = Vec::new();
+        for rule in config.rules.iter().filter(|r| r.group_id.is_none()) {
+            let status = statuses.entry(rule.id.clone()).or_default();
+            match self.ensure(host, rule).await {
+                Ok((id, name)) => {
+                    status.group_id = id.clone();
+                    status.group_name = name.clone();
+                    status.error = None;
+                    live_owned.push((rule, id, name));
+                }
+                Err(error) => {
+                    let msg = host_message(&error);
+                    status.error = Some(msg.clone());
+                    warnings.push(format!("规则“{}”同步跳过：{msg}", rule.name));
+                }
+            }
+        }
+
+        let admin = Admin::new(host);
+        let cpr_groups = admin.groups().await.map_err(SyncError::upstream)?;
+        let mut meta = admin
+            .openai_account_meta()
+            .await
+            .map_err(SyncError::upstream)?;
+
+        let mut live_existing: Vec<(&GroupRule, &str, String)> = Vec::new();
+        for rule in config.rules.iter().filter(|r| r.group_id.is_some()) {
+            let status = statuses.entry(rule.id.clone()).or_default();
+            describe_existing(rule, Ok(&cpr_groups), status);
+            if status.error.is_none() {
+                live_existing.push((
+                    rule,
+                    rule.group_id.as_deref().unwrap_or_default(),
+                    status.group_name.clone(),
+                ));
+            } else if let Some(err) = &status.error {
+                warnings.push(format!("规则“{}”同步跳过：{err}", rule.name));
+            }
+        }
+
+        let now = now_ms();
+        let mut changes: Vec<Change> = plans
+            .iter()
+            .map(|p| Change {
+                account_id: p.account_id.clone(),
+                from: p.level,
+                to: p.level,
+                at_ms: now,
+                added: Vec::new(),
+                removed: Vec::new(),
+                from_plan: None,
+                to_plan: None,
+                source: Some("manual".into()),
+                weight_from: None,
+                weight_to: None,
+            })
+            .collect();
+        let mut failed_accounts = BTreeSet::new();
+        let mut owned_changed = false;
+
+        // 1. 对齐插件自建分组的成员
+        for (rule, owned_gid, owned_name) in &live_owned {
+            let actions: Vec<(usize, bool)> = plans
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    let acct_meta = meta.get(&p.account_id)?;
+                    let currently_in = acct_meta.groups.iter().any(|g| g.id == *owned_gid);
+                    let should_be_in = rule.admits(Some(&p.level), Some(&p.plan));
+                    (currently_in != should_be_in).then_some((i, should_be_in))
+                })
+                .collect();
+            if actions.is_empty() {
+                continue;
+            }
+            owned_changed = true;
+            let status = statuses.entry(rule.id.clone()).or_default();
+            for chunk in actions.chunks(CHUNK) {
+                let pick = |add: bool| -> Vec<String> {
+                    chunk
+                        .iter()
+                        .filter(|(_, a)| *a == add)
+                        .map(|(i, _)| plans[*i].account_id.clone())
+                        .collect()
+                };
+                match host
+                    .change_group_members(GroupMembersChange {
+                        resource_key: rule.id.clone(),
+                        add: pick(true),
+                        remove: pick(false),
+                    })
+                    .await
+                {
+                    Ok(_) => {
+                        for &(i, add) in chunk {
+                            let list = if add {
+                                &mut changes[i].added
+                            } else {
+                                &mut changes[i].removed
+                            };
+                            list.push(owned_name.clone());
+                        }
+                    }
+                    Err(error) => {
+                        let msg = host_message(&error);
+                        status.error = Some(msg.clone());
+                        warnings.push(format!("分组“{owned_name}”成员更新失败：{msg}"));
+                        for &(i, _) in chunk {
+                            failed_accounts.insert(plans[i].account_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. 若插件分组发生过变动且还需要整体写回现有分组，必须先刷新账号元数据，避免覆盖刚改过的自建分组
+        let mut cpr_write_error: Option<String> = None;
+        let needs_weight = plans.iter().any(|p| p.target_weight.is_some());
+        if !live_existing.is_empty() || needs_weight {
+            if owned_changed && !live_existing.is_empty() {
+                meta = admin
+                    .openai_account_meta()
+                    .await
+                    .map_err(SyncError::upstream)?;
+            }
+            let intents: Vec<CprAccountIntent<'_>> = plans
+                .iter()
+                .map(|p| CprAccountIntent {
+                    account_id: &p.account_id,
+                    target_weight: p.target_weight.as_ref().map(|(id, w)| (id.as_str(), *w)),
+                })
+                .collect();
+            let live_refs: Vec<(&GroupRule, &str, &str)> = live_existing
+                .iter()
+                .map(|(rule, gid, name)| (*rule, *gid, name.as_str()))
+                .collect();
+            let (cpr_failed, err) = execute_cpr_batches(
+                &admin,
+                &meta,
+                &live_refs,
+                &intents,
+                |i, rule| Some(rule.admits(Some(&plans[i].level), Some(&plans[i].plan))),
+                &mut changes,
+                &mut statuses,
+            )
+            .await;
+            failed_accounts.extend(cpr_failed);
+            cpr_write_error = err;
+        }
+
+        let mut affected_accounts = 0_usize;
+        let mut add_count = 0_usize;
+        let mut remove_count = 0_usize;
+        let mut weight_change_count = 0_usize;
+        let mut recorded_changes = Vec::new();
+
+        for (i, p) in plans.iter().enumerate() {
+            if failed_accounts.contains(&p.account_id) {
+                continue;
+            }
+            store::set_grouped_snapshot(host, &p.account_id, p.level, &p.plan).await?;
+            let c = &changes[i];
+            if !c.added.is_empty() || !c.removed.is_empty() || c.weight_to.is_some() {
+                affected_accounts += 1;
+                add_count += c.added.len();
+                remove_count += c.removed.len();
+                weight_change_count += usize::from(c.weight_to.is_some());
+                recorded_changes.push(c.clone());
+            }
+        }
+
+        let mut next_plans = current_plans;
+        {
+            let mut state = lock(&self.state);
+            state.scanned = true;
+            state.retry.retain(|id| failed_accounts.contains(id));
+            state.retry.extend(failed_accounts.iter().cloned());
+            for id in &failed_accounts {
+                next_plans.remove(id);
+            }
+            state.last_plans = next_plans;
+            state.status.synced_ms = now;
+            state.status.rules = statuses;
+            state.status.error.clone_from(&cpr_write_error);
+            for change in recorded_changes.into_iter().rev() {
+                state.status.changes.insert(0, change);
+            }
+            state.status.changes.truncate(MAX_CHANGES);
+        }
+        self.persist_runtime_state(host).await;
+
+        if let Some(reason) = cpr_write_error {
+            return Err(SyncError::upstream(reason));
+        }
+
+        Ok(SyncResult {
+            total_accounts: plans.len(),
+            affected_accounts,
+            add_count,
+            remove_count,
+            weight_change_count,
+            warnings,
+        })
     }
 
     /// 建（或找到）插件新建的分组，返回 CPR 里的 ID 和当前名称
@@ -529,7 +1152,7 @@ impl Groups {
                 resource_key: rule.id.clone(),
                 name: rule.name.clone(),
                 color: rule.color.clone(),
-                description: Some("账号探测插件在测票判定变化时调整成员".into()),
+                description: Some("账号探测插件按规则自动同步成员".into()),
             })
             .await?;
         lock(&self.state).owned_group_ids.insert(group.id.clone());
@@ -543,8 +1166,8 @@ impl Groups {
         transitions: &[Transition],
         changes: &mut [Change],
         statuses: &mut BTreeMap<String, RuleStatus>,
-    ) -> Outcome {
-        let mut retry = false;
+    ) -> BTreeSet<String> {
+        let mut failed_accounts = BTreeSet::new();
         for rule in config.rules.iter().filter(|r| r.group_id.is_none()) {
             let actions: Vec<(usize, bool)> = transitions
                 .iter()
@@ -566,8 +1189,14 @@ impl Groups {
             status.group_id = group_id;
             status.group_name.clone_from(&group_name);
             status.error = None;
-            let mut failed = None;
+            let mut rule_error = None;
             for chunk in actions.chunks(CHUNK) {
+                if rule_error.is_some() {
+                    for &(i, _) in chunk {
+                        failed_accounts.insert(transitions[i].account_id.clone());
+                    }
+                    continue;
+                }
                 let pick = |add: bool| -> Vec<String> {
                     chunk
                         .iter()
@@ -583,17 +1212,12 @@ impl Groups {
                     })
                     .await
                 {
-                    failed = Some(error);
-                    break;
-                }
-            }
-            match failed {
-                Some(error) => {
-                    retry = true;
-                    status.error = Some(host_message(&error));
-                }
-                None => {
-                    for (i, add) in actions {
+                    rule_error = Some(error);
+                    for &(i, _) in chunk {
+                        failed_accounts.insert(transitions[i].account_id.clone());
+                    }
+                } else {
+                    for &(i, add) in chunk {
                         let list = if add {
                             &mut changes[i].added
                         } else {
@@ -603,14 +1227,17 @@ impl Groups {
                     }
                 }
             }
+            if let Some(error) = rule_error {
+                status.error = Some(host_message(&error));
+            }
         }
-        Outcome { retry }
+        failed_accounts
     }
 }
 
 fn describe_existing(
     rule: &GroupRule,
-    groups: Result<&[GroupRef], &String>,
+    groups: Result<&[AccountGroupRef], &String>,
     status: &mut RuleStatus,
 ) {
     let gid = rule.group_id.as_deref().unwrap_or_default();
@@ -630,104 +1257,206 @@ fn describe_existing(
     }
 }
 
-/// 经 CPR 管理员接口调整现有分组：只读、只写判定变了的账号；每个账号读它现在的全部分组，
-/// 加上或去掉规则的分组后整体写回，账号的其他分组（包括手动加的）不变
-async fn apply_existing(
+type CprBatchKey = (Option<Vec<String>>, Option<u16>);
+
+struct CprAccountIntent<'a> {
+    account_id: &'a str,
+    target_weight: Option<(&'a str, u16)>,
+}
+
+async fn execute_cpr_batches(
+    admin: &Admin<'_>,
+    meta: &HashMap<String, AccountAdminMeta>,
+    live_existing: &[(&GroupRule, &str, &str)],
+    intents: &[CprAccountIntent<'_>],
+    rule_action: impl Fn(usize, &GroupRule) -> Option<bool>,
+    changes: &mut [Change],
+    statuses: &mut BTreeMap<String, RuleStatus>,
+) -> (BTreeSet<String>, Option<String>) {
+    let mut batches: BTreeMap<CprBatchKey, Vec<usize>> = BTreeMap::new();
+    let mut planned_groups: Vec<(Vec<String>, Vec<String>)> =
+        vec![(Vec::new(), Vec::new()); intents.len()];
+    let mut planned_weights: Vec<(Option<u16>, Option<u16>)> = vec![(None, None); intents.len()];
+
+    for (i, intent) in intents.iter().enumerate() {
+        let Some(acct_meta) = meta.get(intent.account_id) else {
+            continue;
+        };
+        let current: BTreeSet<&str> = acct_meta.groups.iter().map(|g| g.id.as_str()).collect();
+        let mut desired = current.clone();
+        let mut added_names = Vec::new();
+        let mut removed_names = Vec::new();
+        for (rule, gid, name) in live_existing {
+            match rule_action(i, rule) {
+                Some(true) if desired.insert(gid) => added_names.push((*name).to_owned()),
+                Some(false) if desired.remove(gid) => removed_names.push((*name).to_owned()),
+                _ => {}
+            }
+        }
+        let desired_groups =
+            (desired != current).then(|| desired.into_iter().map(str::to_owned).collect());
+        let desired_weight = intent
+            .target_weight
+            .and_then(|(_, w)| (acct_meta.weight != Some(w)).then_some(w));
+        if desired_groups.is_some() || desired_weight.is_some() {
+            planned_groups[i] = (added_names, removed_names);
+            planned_weights[i] = (acct_meta.weight, desired_weight);
+            batches
+                .entry((desired_groups, desired_weight))
+                .or_default()
+                .push(i);
+        }
+    }
+
+    let mut failed = BTreeSet::new();
+    let mut batch_error = None;
+    for ((group_ids, weight), indexes) in &batches {
+        let ids: Vec<String> = indexes
+            .iter()
+            .map(|i| intents[*i].account_id.to_owned())
+            .collect();
+        match admin
+            .batch_update_accounts(&ids, None, None, group_ids.as_deref(), *weight)
+            .await
+        {
+            Ok(()) => {
+                for &i in indexes {
+                    let (added_names, removed_names) = &planned_groups[i];
+                    changes[i].added.extend(added_names.iter().cloned());
+                    changes[i].removed.extend(removed_names.iter().cloned());
+                    if let (wf, Some(wt)) = planned_weights[i] {
+                        changes[i].weight_from = wf;
+                        changes[i].weight_to = Some(wt);
+                    }
+                }
+            }
+            Err(reason) => {
+                batch_error = Some(reason.clone());
+                for &i in indexes {
+                    failed.insert(intents[i].account_id.to_owned());
+                    if group_ids.is_some() {
+                        for (rule, _, _) in live_existing {
+                            if rule_action(i, rule).is_some() {
+                                statuses.entry(rule.id.clone()).or_default().error =
+                                    Some(reason.clone());
+                            }
+                        }
+                    }
+                    if let Some((rule_id, _)) = intents[i].target_weight {
+                        statuses.entry(rule_id.to_owned()).or_default().error =
+                            Some(reason.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    (failed, batch_error)
+}
+
+/// 经 CPR 管理员接口增量调整现有分组，并在命中带权重规则时更新 CPR 账号调度权重；
+/// 每个账号只在需要改既存分组时读写全部分组（保留手动加的组），权重只在进入新带权重规则且与现值不同时写入
+async fn apply_cpr_updates(
     host: &HostClient,
     config: &GroupConfig,
     transitions: &[Transition],
     changes: &mut [Change],
     statuses: &mut BTreeMap<String, RuleStatus>,
-) -> Outcome {
-    let rules: Vec<&GroupRule> = config
+) -> (BTreeSet<String>, Option<String>) {
+    let existing_rules: Vec<&GroupRule> = config
         .rules
         .iter()
         .filter(|r| r.group_id.is_some())
         .collect();
-    let needed = rules
+    let existing_needed: Vec<bool> = transitions
         .iter()
-        .any(|rule| transitions.iter().any(|t| t.action(rule).is_some()));
-    if !needed {
-        return Outcome { retry: false };
+        .map(|t| existing_rules.iter().any(|rule| t.action(rule).is_some()))
+        .collect();
+    let needed_existing = existing_needed.iter().any(|v| *v);
+    let needed_weight = transitions.iter().any(|t| t.target_weight.is_some());
+    if !needed_existing && !needed_weight {
+        return (BTreeSet::new(), None);
     }
-    let fail = |statuses: &mut BTreeMap<String, RuleStatus>, reason: &str| {
-        for rule in &rules {
-            statuses.entry(rule.id.clone()).or_default().error = Some(reason.to_owned());
-        }
-        Outcome { retry: true }
-    };
+
     let admin = Admin::new(host);
-    let groups = match admin.groups().await {
-        Ok(groups) => groups,
-        Err(reason) => return fail(statuses, &reason),
-    };
-    // 分组在 CPR 里删掉了的规则不动
     let mut live: Vec<(&GroupRule, &str, String)> = Vec::new();
-    for rule in &rules {
-        let status = statuses.entry(rule.id.clone()).or_default();
-        describe_existing(rule, Ok(&groups), status);
-        if status.error.is_none() {
-            live.push((
-                rule,
-                rule.group_id.as_deref().unwrap_or_default(),
-                status.group_name.clone(),
-            ));
-        }
-    }
-    if live.is_empty() {
-        return Outcome { retry: false };
-    }
-    let accounts = match admin.accounts().await {
-        Ok(accounts) => accounts,
-        Err(reason) => return fail(statuses, &reason),
-    };
-    let mut batches: BTreeMap<Vec<String>, Vec<usize>> = BTreeMap::new();
-    for (i, t) in transitions.iter().enumerate() {
-        let Some(account) = accounts.iter().find(|a| a.id == t.account_id) else {
-            continue;
+    if needed_existing {
+        let groups = match admin.groups().await {
+            Ok(groups) => groups,
+            Err(reason) => {
+                let mut failed = BTreeSet::new();
+                for (i, t) in transitions.iter().enumerate() {
+                    if existing_needed[i] || t.target_weight.is_some() {
+                        failed.insert(t.account_id.clone());
+                    }
+                }
+                for rule in &existing_rules {
+                    statuses.entry(rule.id.clone()).or_default().error = Some(reason.clone());
+                }
+                return (failed, Some(reason));
+            }
         };
-        let current: BTreeSet<&str> = account.groups.iter().map(|g| g.id.as_str()).collect();
-        let mut desired = current.clone();
-        for (rule, gid, _) in &live {
-            match t.action(rule) {
-                Some(true) => {
-                    desired.insert(gid);
-                }
-                Some(false) => {
-                    desired.remove(gid);
-                }
-                None => {}
+        for rule in &existing_rules {
+            let status = statuses.entry(rule.id.clone()).or_default();
+            describe_existing(rule, Ok(&groups), status);
+            if status.error.is_none() {
+                live.push((
+                    rule,
+                    rule.group_id.as_deref().unwrap_or_default(),
+                    status.group_name.clone(),
+                ));
             }
         }
-        if desired != current {
-            batches
-                .entry(desired.into_iter().map(str::to_owned).collect())
-                .or_default()
-                .push(i);
-        }
     }
-    for (group_ids, indexes) in &batches {
-        let ids: Vec<String> = indexes
+
+    let has_live_existing = !live.is_empty()
+        && transitions
             .iter()
-            .map(|i| transitions[*i].account_id.clone())
-            .collect();
-        if let Err(reason) = admin.set_groups(&ids, group_ids).await {
-            return fail(statuses, &reason);
-        }
+            .any(|t| live.iter().any(|(rule, _, _)| t.action(rule).is_some()));
+    if !has_live_existing && !needed_weight {
+        return (BTreeSet::new(), None);
     }
-    // 记下每个账号实际加进/移出的现有分组
-    for (i, t) in transitions.iter().enumerate() {
-        let Some(account) = accounts.iter().find(|a| a.id == t.account_id) else {
-            continue;
-        };
-        for (rule, gid, name) in &live {
-            let member = account.groups.iter().any(|g| g.id == *gid);
-            match t.action(rule) {
-                Some(true) if !member => changes[i].added.push(name.clone()),
-                Some(false) if member => changes[i].removed.push(name.clone()),
-                _ => {}
+
+    let meta = match admin.openai_account_meta().await {
+        Ok(meta) => meta,
+        Err(reason) => {
+            let mut failed = BTreeSet::new();
+            for t in transitions {
+                if (has_live_existing && live.iter().any(|(rule, _, _)| t.action(rule).is_some()))
+                    || t.target_weight.is_some()
+                {
+                    failed.insert(t.account_id.clone());
+                }
+                if let Some((rule_id, _)) = &t.target_weight {
+                    statuses.entry(rule_id.clone()).or_default().error = Some(reason.clone());
+                }
             }
+            for (rule, _, _) in &live {
+                statuses.entry(rule.id.clone()).or_default().error = Some(reason.clone());
+            }
+            return (failed, Some(reason));
         }
-    }
-    Outcome { retry: false }
+    };
+
+    let intents: Vec<CprAccountIntent<'_>> = transitions
+        .iter()
+        .map(|t| CprAccountIntent {
+            account_id: &t.account_id,
+            target_weight: t.target_weight.as_ref().map(|(id, w)| (id.as_str(), *w)),
+        })
+        .collect();
+    let live_refs: Vec<(&GroupRule, &str, &str)> = live
+        .iter()
+        .map(|(rule, gid, name)| (*rule, *gid, name.as_str()))
+        .collect();
+    execute_cpr_batches(
+        &admin,
+        &meta,
+        &live_refs,
+        &intents,
+        |i, rule| transitions[i].action(rule),
+        changes,
+        statuses,
+    )
+    .await
 }

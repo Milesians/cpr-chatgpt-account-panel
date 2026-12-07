@@ -52,7 +52,7 @@ async function testTelegram() {
     </header>
 
     <section v-if="tab === 'groups'" class="probe-detail-card">
-      <GroupsPanel :overview="overview" />
+      <GroupsPanel :overview="overview" @changed="emit('changed')" />
     </section>
 
     <template v-else>
