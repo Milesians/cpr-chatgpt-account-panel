@@ -101,7 +101,7 @@
 .probe-monitor-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 14px 20px; }
 .monitor-search { max-width: 260px; }
 .monitor-loading { padding: 48px 24px; text-align: center; color: var(--z-color-text-tertiary); font-size: 13px; }
-.probe-monitor-head, .probe-monitor-row { display: grid; grid-template-columns: 20px minmax(190px, 275px) minmax(0, 1fr) 48px minmax(152px, 205px) 118px; align-items: center; gap: 0 20px; padding: 0 20px; }
+.probe-monitor-head, .probe-monitor-row { display: grid; grid-template-columns: 20px minmax(185px, 260px) minmax(110px, 156px) minmax(0, 1fr) 48px minmax(150px, 198px) 118px; align-items: center; gap: 0 16px; padding: 0 20px; }
 .probe-monitor-head { padding-block: 8px; border-top: 1px solid var(--z-color-border-secondary, var(--z-color-border)); background: var(--z-table-header-bg, var(--z-color-fill-quaternary)); color: var(--z-color-text-tertiary); font-size: 11px; }
 .head-rate { text-align: right; }
 .probe-monitor-row { padding-block: 14px; border-top: 1px solid var(--z-color-border-secondary, var(--z-color-border)); transition: background .15s; }
@@ -144,6 +144,13 @@ button.subscription-cell:hover .subscription-status { text-decoration: underline
 .subscription-cell[data-tone=ok] .subscription-status { color: var(--z-color-success-text); }
 .subscription-cell[data-tone=warn] .subscription-status { color: var(--z-color-warning-text); }
 .subscription-cell[data-tone=bad] :is(.subscription-status, .subscription-meta:not(.subscription-billing-date)) { color: var(--z-color-error-text); }
+.proxy-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
+.proxy-mobile-label { display: none; }
+.proxy-name { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; font-size: 12px; font-weight: 500; color: var(--z-color-text); }
+.proxy-name i { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.proxy-meta { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--z-color-text-tertiary); font-variant-numeric: tabular-nums; }
+.proxy-cell[data-tone=muted] .proxy-name { color: var(--z-color-text-tertiary); font-weight: 400; }
+.proxy-cell[data-tone=warn] :is(.proxy-name, .proxy-meta) { color: var(--z-color-warning-text); }
 
 /* 时间条 */
 .probe-range-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -237,8 +244,8 @@ button.subscription-cell:hover .subscription-status { text-decoration: underline
 .settings-row { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; font-size: 13px; }
 .settings-note { margin: 0; font-size: 12px; color: var(--z-color-text-tertiary); line-height: 1.6; }
 
-@media (max-width: 1000px) {
-  .probe-monitor-head, .probe-monitor-row { grid-template-columns: 20px minmax(150px, 220px) minmax(0, 1fr) 44px minmax(125px, 165px) 112px; gap: 0 14px; }
+@media (max-width: 1100px) {
+  .probe-monitor-head, .probe-monitor-row { grid-template-columns: 20px minmax(150px, 210px) minmax(92px, 130px) minmax(0, 1fr) 44px minmax(125px, 160px) 110px; gap: 0 12px; }
   .probe-verdict-panel { grid-template-columns: 1fr 1fr; }
   .verdict-notes { grid-column: 1 / -1; }
 }
@@ -254,13 +261,15 @@ button.subscription-cell:hover .subscription-status { text-decoration: underline
   .probe-monitor-toolbar { gap: 8px; padding: 12px 14px; }
   .probe-monitor-toolbar > div:first-child { flex: 1 1 100%; gap: 8px; }
   .monitor-search { flex: 1 0 100%; width: 100%; max-width: none; }
-  .probe-monitor-toolbar :is(.w-32, .w-36) { width: auto; min-width: 0; flex: 1 1 0; }
+  .probe-monitor-toolbar :is(.w-32, .w-36, .w-40) { width: auto; min-width: 0; flex: 1 1 0; }
   .probe-monitor-toolbar > .z-segmented, .probe-monitor-toolbar > [role=radiogroup] { width: 100%; }
   .probe-monitor-head { grid-template-columns: 20px 1fr; padding-inline: 14px; }
-  .head-strip, .head-rate, .head-subscription, .head-actions { display: none; }
-  .probe-monitor-row { grid-template-columns: 20px minmax(0, 1fr) auto; grid-template-areas: 'check account actions' 'check subscription subscription' 'strip strip rate'; gap: 10px; row-gap: 7px; padding: 11px 14px; }
+  .head-proxy, .head-strip, .head-rate, .head-subscription, .head-actions { display: none; }
+  .probe-monitor-row { grid-template-columns: 20px minmax(0, 1fr) auto; grid-template-areas: 'check account actions' 'check proxy proxy' 'check subscription subscription' 'strip strip rate'; gap: 10px; row-gap: 7px; padding: 11px 14px; }
   .probe-monitor-row > :first-child { grid-area: check; }
   .monitor-account { grid-area: account; }
+  .proxy-cell { grid-area: proxy; flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; }
+  .proxy-mobile-label { display: inline; font-size: 11px; color: var(--z-color-text-tertiary); }
   .monitor-actions { grid-area: actions; width: auto; }
   .monitor-strip { grid-area: strip; }
   .subscription-cell { grid-area: subscription; }

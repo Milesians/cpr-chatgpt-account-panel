@@ -21,6 +21,9 @@ import {
   paymentIssue,
   paymentTag,
   paymentText,
+  proxyDisplay,
+  proxyFilterOption,
+  proxySearchText,
   rowAccentTone,
   shortDate,
   subscriptionBillingDateText,
@@ -220,4 +223,102 @@ test('account filter classification and row accent tones', () => {
   assert.equal(isUnchecked(blockedAcct), false)
   assert.equal(matchesAccountFilter(blockedAcct, 'blocked'), true)
   assert.equal(rowAccentTone(blockedAcct), 'warn')
+})
+
+test('proxy display, filter option, and search text', () => {
+  assert.equal(proxyDisplay(null), null)
+  assert.equal(proxyFilterOption(undefined), null)
+  assert.equal(proxySearchText(null), '')
+
+  const direct = { kind: 'direct' as const }
+  assert.deepEqual(proxyDisplay(direct), {
+    label: '直连',
+    sublabel: '',
+    tone: 'muted',
+    tooltip: '未绑定代理（走默认出口）',
+  })
+  assert.deepEqual(proxyFilterOption(direct), { value: '__direct__', label: '直连' })
+  assert.equal(proxySearchText(direct), '直连')
+
+  const savedEnabled = {
+    kind: 'saved' as const,
+    id: 'p1',
+    name: '美国住宅-LAX',
+    endpoint: 'socks5h://198.51.100.12:1080',
+    enabled: true,
+  }
+  assert.deepEqual(proxyDisplay(savedEnabled), {
+    label: '美国住宅-LAX',
+    sublabel: 'socks5h://198.51.100.12:1080',
+    tone: 'normal',
+    tooltip: '绑定代理：美国住宅-LAX（socks5h://198.51.100.12:1080）',
+  })
+  assert.deepEqual(proxyFilterOption(savedEnabled), {
+    value: 'saved:p1',
+    label: '美国住宅-LAX',
+  })
+  assert.match(proxySearchText(savedEnabled), /美国住宅-LAX/)
+  assert.match(proxySearchText(savedEnabled), /198\.51\.100\.12:1080/)
+
+  const savedDisabled = {
+    kind: 'saved' as const,
+    id: 'p2',
+    name: '日本节点-TYO',
+    endpoint: 'http://203.0.113.8:8080',
+    enabled: false,
+  }
+  assert.deepEqual(proxyDisplay(savedDisabled), {
+    label: '日本节点-TYO',
+    sublabel: '已停用 · 走默认出口',
+    tone: 'warn',
+    tooltip: '绑定代理「日本节点-TYO」已停用，当前请求走默认出口（http://203.0.113.8:8080）',
+  })
+  assert.deepEqual(proxyFilterOption(savedDisabled), {
+    value: 'saved:p2',
+    label: '日本节点-TYO（已停用）',
+  })
+
+  const savedDegraded = {
+    kind: 'saved' as const,
+    id: 'p3',
+    endpoint: 'http://10.0.0.1:8080',
+  }
+  assert.deepEqual(proxyDisplay(savedDegraded), {
+    label: 'http://10.0.0.1:8080',
+    sublabel: '',
+    tone: 'normal',
+    tooltip: '绑定代理：http://10.0.0.1:8080',
+  })
+
+  const missing = {
+    kind: 'missing' as const,
+    id: 'p_gone',
+    endpoint: 'http://198.51.100.99:8888',
+    enabled: false,
+  }
+  assert.deepEqual(proxyDisplay(missing), {
+    label: 'http://198.51.100.99:8888',
+    sublabel: '代理已移除',
+    tone: 'warn',
+    tooltip: '原绑定代理已移除（http://198.51.100.99:8888） · ID: p_gone',
+  })
+  assert.deepEqual(proxyFilterOption(missing), {
+    value: 'missing:p_gone',
+    label: 'http://198.51.100.99:8888（已移除）',
+  })
+
+  const inline = {
+    kind: 'inline' as const,
+    endpoint: 'http://192.0.2.44:7890',
+  }
+  assert.deepEqual(proxyDisplay(inline), {
+    label: 'http://192.0.2.44:7890',
+    sublabel: '自定义地址',
+    tone: 'normal',
+    tooltip: '自定义代理地址：http://192.0.2.44:7890',
+  })
+  assert.deepEqual(proxyFilterOption(inline), {
+    value: 'inline:http://192.0.2.44:7890',
+    label: 'http://192.0.2.44:7890（自定义）',
+  })
 })

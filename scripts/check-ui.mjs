@@ -80,6 +80,13 @@ const mockAccounts = [
       delinquent_since_ms: now - 3 * dayMs,
       grace_ends_at_ms: Date.now() + 4 * dayMs,
     },
+    proxy: {
+      kind: 'saved',
+      id: 'proxy-us-1',
+      name: '美国住宅-LAX',
+      endpoint: 'socks5h://198.51.100.12:1080',
+      enabled: true,
+    },
     blocker: null,
   },
   {
@@ -124,6 +131,13 @@ const mockAccounts = [
       created_at_ms: now - 12 * dayMs,
       checked_at_ms: now - 3600_000,
     },
+    proxy: {
+      kind: 'saved',
+      id: 'proxy-jp-1',
+      name: '日本节点-TYO',
+      endpoint: 'http://203.0.113.8:8080',
+      enabled: false,
+    },
     blocker: null,
   },
   {
@@ -143,6 +157,10 @@ const mockAccounts = [
     },
     usage: null,
     payment: null,
+    proxy: {
+      kind: 'inline',
+      endpoint: 'http://192.0.2.44:7890',
+    },
     blocker: {
       code: 'token_expired',
       message: '访问令牌已过期，需要重新登录',
@@ -160,6 +178,9 @@ const mockAccounts = [
     quota: null,
     usage: null,
     payment: null,
+    proxy: {
+      kind: 'direct',
+    },
     blocker: {
       code: 'token_expired',
       message: '访问令牌已过期，请先重新登录',
@@ -786,8 +807,11 @@ try {
     const rows = [...document.querySelectorAll('.probe-monitor-row')];
     const work = rows.find(row => row.dataset.account === 'acc-work');
     const paid = rows.find(row => row.dataset.account === 'acc-codex');
+    const savedPw = rows.find(row => row.dataset.account === 'acc-expired-saved');
+    const expired = rows.find(row => row.dataset.account === 'acc-expired');
     return {
       count: rows.length, work: work?.innerText, paid: paid?.innerText,
+      savedPw: savedPw?.innerText, expired: expired?.innerText,
       cells: work?.querySelectorAll('.probe-cell').length,
       stripHeight: work?.querySelector('.probe-strip').getBoundingClientRect().height,
       lightBg: getComputedStyle(document.querySelector('.probe-monitor-list')).backgroundColor,
@@ -796,16 +820,36 @@ try {
   `)
   assert.equal(listStats.count, 4, '探测、订阅共用一个账号列表')
   assert.match(listStats.work, /降智/)
+  assert.match(listStats.work, /美国住宅-LAX/)
   assert.match(listStats.work, /付款逾期/)
   assert.match(listStats.work, /宽限期至 .*剩 4 天/)
   assert.match(listStats.work, /账单日 \d{4}\/\d{2}\/\d{2}/, '宽限期账号主界面应同时显示账单日')
+  assert.match(listStats.paid, /日本节点-TYO/)
+  assert.match(listStats.paid, /已停用 · 走默认出口/)
   assert.match(listStats.paid, /未查订阅/, '旧的已支付账单不能当作订阅有效')
   assert.match(listStats.paid, /账单日 2026\/10\/25/, '已查账单账号主界面应显示账单日')
+  assert.match(listStats.savedPw, /http:\/\/192\.0\.2\.44:7890/)
+  assert.match(listStats.expired, /直连/)
   assert.match(listStats.text, /免输重登/)
   assert.match(listStats.text, /去重新登录/)
   assert.doesNotMatch(listStats.text, /额度|周额度/)
   assert.ok(listStats.cells > 0, '默认保留可点开的探针时间条')
   assert.ok(listStats.stripHeight <= 14, '探针默认采用紧凑高度')
+
+  const proxySearchResult = await evaluate(`
+    const input = document.querySelector('.monitor-search input') || document.querySelector('input[aria-label="搜索账号"]');
+    if (!input) throw new Error('missing search input');
+    input.value = '美国住宅';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await new Promise(r => setTimeout(r, 80));
+    const matched = [...document.querySelectorAll('.probe-monitor-row')].map(el => el.dataset.account);
+    input.value = '';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await new Promise(r => setTimeout(r, 80));
+    const restored = document.querySelectorAll('.probe-monitor-row').length;
+    return { matched, restored };
+  `)
+  assert.deepEqual(proxySearchResult, { matched: ['acc-work'], restored: 4 }, '搜索框应支持按代理名称筛选')
 
   const expanded = await evaluate(`
     const toggle = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === '展开探针');

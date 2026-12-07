@@ -1,4 +1,4 @@
-import type { Account, LastPayment, Share, UsageSummary } from './api'
+import type { Account, AccountProxy, LastPayment, Share, UsageSummary } from './api'
 
 /** 一律按北京时间显示，和 CPR 其它插件一致 */
 const TZ = 'Asia/Shanghai'
@@ -369,4 +369,100 @@ export function rowAccentTone(a: Account): 'bad' | 'warn' | 'none' {
 
 export function title(a: Account): string {
   return a.email || a.name
+}
+
+export interface ProxyDisplay {
+  label: string
+  sublabel: string
+  tone: 'normal' | 'muted' | 'warn'
+  tooltip: string
+}
+
+/** 格式化账号当前绑定的代理展示文案、色调与悬停说明 */
+export function proxyDisplay(proxy: AccountProxy | null | undefined): ProxyDisplay | null {
+  if (!proxy)
+    return null
+  const id = proxy.id?.trim() || ''
+  const name = proxy.name?.trim() || ''
+  const endpoint = proxy.endpoint?.trim() || ''
+  switch (proxy.kind) {
+    case 'direct':
+      return {
+        label: '直连',
+        sublabel: '',
+        tone: 'muted',
+        tooltip: '未绑定代理（走默认出口）',
+      }
+    case 'inline':
+      return {
+        label: endpoint || '自定义代理',
+        sublabel: '自定义地址',
+        tone: 'normal',
+        tooltip: endpoint ? `自定义代理地址：${endpoint}` : '自定义代理地址',
+      }
+    case 'missing':
+      return {
+        label: endpoint || id || '已移除代理',
+        sublabel: '代理已移除',
+        tone: 'warn',
+        tooltip: `原绑定代理已移除${endpoint ? `（${endpoint}）` : ''}${id ? ` · ID: ${id}` : ''}`,
+      }
+    case 'saved': {
+      const label = name || endpoint || id || '已绑定代理'
+      if (proxy.enabled === false) {
+        return {
+          label,
+          sublabel: '已停用 · 走默认出口',
+          tone: 'warn',
+          tooltip: `绑定代理「${label}」已停用，当前请求走默认出口${endpoint && endpoint !== label ? `（${endpoint}）` : ''}`,
+        }
+      }
+      return {
+        label,
+        sublabel: name && endpoint ? endpoint : '',
+        tone: 'normal',
+        tooltip: name && endpoint ? `绑定代理：${name}（${endpoint}）` : `绑定代理：${label}`,
+      }
+    }
+  }
+}
+
+/** 生成列表顶部「绑定代理」筛选下拉选项 */
+export function proxyFilterOption(proxy: AccountProxy | null | undefined): { value: string, label: string } | null {
+  if (!proxy)
+    return null
+  const id = proxy.id?.trim() || ''
+  const name = proxy.name?.trim() || ''
+  const endpoint = proxy.endpoint?.trim() || ''
+  switch (proxy.kind) {
+    case 'direct':
+      return { value: '__direct__', label: '直连' }
+    case 'saved': {
+      const label = name || endpoint || id || '已绑定代理'
+      return {
+        value: `saved:${id || label}`,
+        label: proxy.enabled === false ? `${label}（已停用）` : label,
+      }
+    }
+    case 'missing':
+      return {
+        value: `missing:${id || endpoint || 'unknown'}`,
+        label: `${endpoint || id || '已移除代理'}（已移除）`,
+      }
+    case 'inline':
+      return {
+        value: `inline:${endpoint || 'unknown'}`,
+        label: `${endpoint || '自定义代理'}（自定义）`,
+      }
+  }
+}
+
+/** 列表关键词搜索使用的代理拼接文本 */
+export function proxySearchText(proxy: AccountProxy | null | undefined): string {
+  const display = proxyDisplay(proxy)
+  if (!display || !proxy)
+    return ''
+  return [display.label, display.sublabel, proxy.id?.trim(), proxy.endpoint?.trim()]
+    .filter(Boolean)
+    .join(' ')
 }

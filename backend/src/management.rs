@@ -1,10 +1,12 @@
 //! 管理页面与接口（只有 CPR 的管理员能打开，页面在 CPR 的隔离 iframe 里）
 
+use std::collections::HashMap;
+
 use futures::{StreamExt, stream};
 use gateway_plugin_sdk::{
     PluginFault,
     call::{
-        host::AuthRuntimeAccount,
+        host::{AuthRuntimeAccount, LogLevel, ProxySummary},
         management::{
             ManagementPage, ManagementRegistration, ManagementRequest, ManagementResource,
         },
@@ -15,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::admin::{AccountProxyRecord, Admin};
 use crate::api::{self, ApiError, Reply, parse_query, required};
 use crate::billing::{self, LastPayment};
 use crate::chatgpt::{self, Problem, Session};
@@ -187,6 +190,70 @@ struct Quota {
     windows: Vec<QuotaWindow>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct AccountProxy {
+    /// direct / saved / missing / inline
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+}
+
+fn resolve_account_proxy(
+    record: &AccountProxyRecord,
+    catalog: Option<&HashMap<&str, &ProxySummary>>,
+) -> AccountProxy {
+    match (&record.proxy_id, &record.endpoint) {
+        (None, None) => AccountProxy {
+            kind: "direct",
+            id: None,
+            name: None,
+            endpoint: None,
+            enabled: None,
+        },
+        (None, Some(endpoint)) => AccountProxy {
+            kind: "inline",
+            id: None,
+            name: None,
+            endpoint: Some(endpoint.clone()),
+            enabled: None,
+        },
+        (Some(proxy_id), endpoint) => match catalog {
+            Some(map) => match map.get(proxy_id.as_str()) {
+                Some(summary) => {
+                    let name = Some(summary.name.trim().to_owned()).filter(|s| !s.is_empty());
+                    AccountProxy {
+                        kind: "saved",
+                        id: Some(proxy_id.clone()),
+                        name,
+                        endpoint: endpoint.clone(),
+                        enabled: Some(summary.enabled),
+                    }
+                }
+                None => AccountProxy {
+                    kind: "missing",
+                    id: Some(proxy_id.clone()),
+                    name: None,
+                    endpoint: endpoint.clone(),
+                    enabled: Some(false),
+                },
+            },
+            None => AccountProxy {
+                kind: "saved",
+                id: Some(proxy_id.clone()),
+                name: None,
+                endpoint: endpoint.clone(),
+                enabled: None,
+            },
+        },
+    }
+}
+
 #[derive(Serialize)]
 struct Row {
     id: String,
@@ -204,56 +271,88 @@ struct Row {
     quota: Option<Quota>,
     usage: Option<Summary>,
     payment: Option<LastPayment>,
+    /// 当前绑定的代理；管理接口不可用时为 None
+    proxy: Option<AccountProxy>,
 }
 
 async fn accounts(host: &HostClient, include_quota: bool) -> Result<Value, ApiError> {
     let now = now_ms();
-    let list: Vec<AuthRuntimeAccount> = host::openai_accounts(host)
-        .await?
+    let admin = Admin::new(host);
+    let (accounts_res, bindings_res, proxies_res) = futures::join!(
+        host::openai_accounts(host),
+        admin.openai_account_proxies(),
+        host::proxies(host),
+    );
+    let list: Vec<AuthRuntimeAccount> = accounts_res?
         .into_iter()
         .filter(chatgpt::supported)
         .collect();
+    let bindings = match bindings_res {
+        Ok(map) => Some(map),
+        Err(reason) => {
+            host::log(
+                host,
+                "account_proxies_unread",
+                LogLevel::Warn,
+                json!({ "reason": reason }),
+            )
+            .await;
+            None
+        }
+    };
+    let proxies = proxies_res.ok();
+    let proxy_map: Option<HashMap<&str, &ProxySummary>> = proxies
+        .as_ref()
+        .map(|items| items.iter().map(|p| (p.id.as_str(), p)).collect());
+
     let rows: Vec<Row> = stream::iter(list)
-        .map(|a| async move {
-            let (quota, usage, payment) = futures::join!(
-                async {
-                    if include_quota {
-                        host::quota(host, &a.account_id).await.ok()
-                    } else {
-                        None
-                    }
-                },
-                store::usage(host, &a.account_id),
-                store::payment(host, &a.account_id),
-            );
-            Row {
-                kind: match chatgpt::is_team(a.plan_type.as_deref()) {
-                    Some(true) => "team",
-                    Some(false) => "personal",
-                    None => "unknown",
-                },
-                blocker: chatgpt::blocker(&a, now),
-                quota: quota.map(|q| Quota {
-                    observed_at_ms: q.observed_at_ms,
-                    windows: q
-                        .windows
-                        .into_iter()
-                        .map(|w| QuotaWindow {
-                            window_seconds: w.window_seconds,
-                            used_percent: w.used_percent.filter(|v| v.is_finite()),
-                            reset_at_ms: w.reset_at_ms,
-                        })
-                        .collect(),
-                }),
-                usage: usage.ok().flatten(),
-                payment: payment.ok().flatten(),
-                id: a.account_id,
-                name: a.name,
-                email: a.email,
-                plan_type: a.plan_type,
-                enabled: a.enabled,
-                credential_state: a.credential_state,
-                access_token_expires_at_ms: a.access_token_expires_at_ms,
+        .map(|a| {
+            let proxy = bindings
+                .as_ref()
+                .and_then(|map| map.get(&a.account_id))
+                .map(|rec| resolve_account_proxy(rec, proxy_map.as_ref()));
+            async move {
+                let (quota, usage, payment) = futures::join!(
+                    async {
+                        if include_quota {
+                            host::quota(host, &a.account_id).await.ok()
+                        } else {
+                            None
+                        }
+                    },
+                    store::usage(host, &a.account_id),
+                    store::payment(host, &a.account_id),
+                );
+                Row {
+                    kind: match chatgpt::is_team(a.plan_type.as_deref()) {
+                        Some(true) => "team",
+                        Some(false) => "personal",
+                        None => "unknown",
+                    },
+                    blocker: chatgpt::blocker(&a, now),
+                    quota: quota.map(|q| Quota {
+                        observed_at_ms: q.observed_at_ms,
+                        windows: q
+                            .windows
+                            .into_iter()
+                            .map(|w| QuotaWindow {
+                                window_seconds: w.window_seconds,
+                                used_percent: w.used_percent.filter(|v| v.is_finite()),
+                                reset_at_ms: w.reset_at_ms,
+                            })
+                            .collect(),
+                    }),
+                    usage: usage.ok().flatten(),
+                    payment: payment.ok().flatten(),
+                    proxy,
+                    id: a.account_id,
+                    name: a.name,
+                    email: a.email,
+                    plan_type: a.plan_type,
+                    enabled: a.enabled,
+                    credential_state: a.credential_state,
+                    access_token_expires_at_ms: a.access_token_expires_at_ms,
+                }
             }
         })
         .buffered(LIST_CONCURRENCY)

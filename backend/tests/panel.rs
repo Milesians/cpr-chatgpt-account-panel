@@ -56,6 +56,9 @@ async fn list_reads_cpr_facts_without_credentials_or_upstream() {
     assert_eq!(accounts.len(), 2, "API key accounts are not listed");
     assert_eq!(accounts[0]["kind"], "personal");
     assert_eq!(accounts[1]["kind"], "team");
+    assert_eq!(accounts[0]["proxy"]["kind"], "saved");
+    assert_eq!(accounts[0]["proxy"]["name"], "代理 acct_a");
+    assert_eq!(accounts[0]["proxy"]["enabled"], true);
     assert_eq!(accounts[0]["quota"]["windows"][0]["used_percent"], 42.5);
     assert!(accounts[0]["quota"]["windows"][1]["used_percent"].is_null());
     assert!(accounts[0]["usage"].is_null() && accounts[0]["payment"].is_null());
@@ -423,4 +426,141 @@ async fn billing_error_keeps_previous_billing_date_when_subscription_succeeds() 
         second["payment"]["subscription_expires_at_ms"].as_i64(),
         Some(1_796_083_200_000_i64)
     );
+}
+
+#[tokio::test]
+async fn list_resolves_bound_proxies_and_degrades_gracefully() {
+    let mut host = FakeHost::new(&[
+        "acct_saved_on",
+        "acct_saved_off",
+        "acct_missing",
+        "acct_inline",
+        "acct_direct",
+    ]);
+    host.cpr_proxies = vec![
+        ("p_on".into(), "美国住宅-LAX".into(), true),
+        ("p_off".into(), "日本节点-TYO".into(), false),
+    ];
+    host.cpr_account_proxies.clear();
+    host.cpr_account_proxies
+        .insert("acct_saved_on".into(), Some("p_on".into()));
+    host.cpr_account_proxy_endpoints.insert(
+        "acct_saved_on".into(),
+        Some("socks5h://u:secret@198.51.100.12:1080".into()),
+    );
+    host.cpr_account_proxies
+        .insert("acct_saved_off".into(), Some("p_off".into()));
+    host.cpr_account_proxy_endpoints.insert(
+        "acct_saved_off".into(),
+        Some("http://203.0.113.8:8080".into()),
+    );
+    host.cpr_account_proxies
+        .insert("acct_missing".into(), Some("p_deleted".into()));
+    host.cpr_account_proxy_endpoints.insert(
+        "acct_missing".into(),
+        Some("http://198.51.100.99:8888".into()),
+    );
+    host.cpr_account_proxies.insert("acct_inline".into(), None);
+    host.cpr_account_proxy_endpoints
+        .insert("acct_inline".into(), Some("http://192.0.2.44:7890".into()));
+    host.cpr_account_proxies.insert("acct_direct".into(), None);
+    host.cpr_account_proxy_endpoints
+        .insert("acct_direct".into(), None);
+
+    let mut peer = Peer::start(json!({})).await;
+    let (code, body) = peer
+        .api(
+            "GET",
+            "api/accounts",
+            "include_quota=false",
+            None,
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    let accounts = body["accounts"].as_array().unwrap();
+    let by_id = |id: &str| accounts.iter().find(|a| a["id"] == id).unwrap()["proxy"].clone();
+
+    assert_eq!(
+        by_id("acct_saved_on"),
+        json!({
+            "kind": "saved",
+            "id": "p_on",
+            "name": "美国住宅-LAX",
+            "endpoint": "socks5h://198.51.100.12:1080",
+            "enabled": true,
+        })
+    );
+    assert_eq!(
+        by_id("acct_saved_off"),
+        json!({
+            "kind": "saved",
+            "id": "p_off",
+            "name": "日本节点-TYO",
+            "endpoint": "http://203.0.113.8:8080",
+            "enabled": false,
+        })
+    );
+    assert_eq!(
+        by_id("acct_missing"),
+        json!({
+            "kind": "missing",
+            "id": "p_deleted",
+            "endpoint": "http://198.51.100.99:8888",
+            "enabled": false,
+        })
+    );
+    assert_eq!(
+        by_id("acct_inline"),
+        json!({
+            "kind": "inline",
+            "endpoint": "http://192.0.2.44:7890",
+        })
+    );
+    assert_eq!(by_id("acct_direct"), json!({ "kind": "direct" }));
+
+    // host.proxies.list 失败时，已保存代理降级为保留 id 和 endpoint，省略 name/enabled
+    host.cpr_proxies_fail = true;
+    let (code, body) = peer
+        .api(
+            "GET",
+            "api/accounts",
+            "include_quota=false",
+            None,
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    let saved_on = body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "acct_saved_on")
+        .unwrap()["proxy"]
+        .clone();
+    assert_eq!(
+        saved_on,
+        json!({
+            "kind": "saved",
+            "id": "p_on",
+            "endpoint": "socks5h://198.51.100.12:1080",
+        })
+    );
+
+    // 管理接口无权限或旧版本不支持时，list 仍成功且 proxy 为 null
+    host.cpr_proxies_fail = false;
+    host.cpr_admin_denied = true;
+    let (code, body) = peer
+        .api(
+            "GET",
+            "api/accounts",
+            "include_quota=false",
+            None,
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    for acct in body["accounts"].as_array().unwrap() {
+        assert!(acct["proxy"].is_null(), "{acct}");
+    }
 }

@@ -76,6 +76,14 @@ export interface QuotaWindow {
   reset_at_ms: number | null
 }
 
+export interface AccountProxy {
+  kind: 'direct' | 'saved' | 'missing' | 'inline'
+  id?: string
+  name?: string
+  endpoint?: string
+  enabled?: boolean
+}
+
 export interface Account {
   id: string
   name: string
@@ -91,6 +99,7 @@ export interface Account {
   quota: { observed_at_ms: number | null, windows: QuotaWindow[] } | null
   usage: UsageSummary | null
   payment: LastPayment | null
+  proxy?: AccountProxy | null
 }
 
 export interface Window {

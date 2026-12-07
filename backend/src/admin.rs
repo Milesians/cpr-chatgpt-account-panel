@@ -6,6 +6,8 @@
 //! 管理接口经 `host.http.dispatch` 发给宿主自己的路由：只传相对路径，宿主给子请求注入插件身份，
 //! 不需要管理 API Key，也不出本机网络。
 
+use std::collections::HashMap;
+
 use gateway_plugin_sdk::{
     call::middleware::{MiddlewareHeader, http::Version},
     client::{HostClient, HttpBody, HttpFrame, HttpRequest},
@@ -17,10 +19,83 @@ use crate::chatgpt::encode;
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const TIMEOUT_MS: u64 = 20_000;
+const PAGE_SIZE: u32 = 200;
+const MAX_PAGES: u32 = 100;
 
+const ACCOUNTS: &str = "/api/admin/accounts";
 const ACCOUNT_DETAIL: &str = "/api/admin/accounts/detail";
 const OAUTH_START: &str = "/api/admin/accounts/oauth/start";
 const OAUTH_COMPLETE: &str = "/api/admin/accounts/oauth/complete";
+
+/// 账号绑定的代理事实（来自 CPR 管理接口）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountProxyRecord {
+    pub proxy_id: Option<String>,
+    pub endpoint: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountProxyItem {
+    id: String,
+    #[serde(default)]
+    outbound_proxy_id: Option<String>,
+    #[serde(default)]
+    outbound_proxy_endpoint: Option<String>,
+}
+
+impl AccountProxyItem {
+    fn into_record(self) -> AccountProxyRecord {
+        let proxy_id = self
+            .outbound_proxy_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let endpoint = self
+            .outbound_proxy_endpoint
+            .as_deref()
+            .and_then(sanitize_endpoint);
+        AccountProxyRecord { proxy_id, endpoint }
+    }
+}
+
+#[derive(Deserialize)]
+struct Page<T> {
+    #[serde(default = "Vec::new")]
+    items: Vec<T>,
+    #[serde(default)]
+    page: PageMeta,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PageMeta {
+    #[serde(default)]
+    total_pages: u32,
+}
+
+fn sanitize_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(scheme_pos) = trimmed.find("://") {
+        let scheme_end = scheme_pos + 3;
+        let after_scheme = &trimmed[scheme_end..];
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .map_or(trimmed.len(), |i| scheme_end + i);
+        let authority = &trimmed[scheme_end..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let host_part = &authority[at_pos + 1..];
+            if host_part.is_empty() {
+                return None;
+            }
+            let rest = &trimmed[authority_end..];
+            return Some(format!("{}{}{}", &trimmed[..scheme_end], host_part, rest));
+        }
+    }
+    Some(trimmed.to_owned())
+}
 
 /// 账号绑定的已保存代理（`outboundProxyId`）；代理停用时仍保留 ID，没绑或用的是内联代理地址时为空
 #[derive(Debug, Clone, Deserialize)]
@@ -166,6 +241,32 @@ impl<'a> Admin<'a> {
         Ok(detail.account.proxy_id())
     }
 
+    /// 批量读取 OpenAI 账号的代理绑定（`GET /api/admin/accounts?provider=openai`）
+    ///
+    /// # Errors
+    /// 管理接口失败或账号太多时返回原因
+    pub async fn openai_account_proxies(
+        &self,
+    ) -> Result<HashMap<String, AccountProxyRecord>, String> {
+        let mut out = HashMap::new();
+        for page in 1..=MAX_PAGES {
+            let query = format!("provider=openai&page={page}&pageSize={PAGE_SIZE}");
+            let p: Page<AccountProxyItem> = self.call("GET", ACCOUNTS, &query, None).await?;
+            let n = p.items.len();
+            for item in p.items {
+                let id = item.id.trim().to_owned();
+                if id.is_empty() {
+                    continue;
+                }
+                out.insert(id, item.into_record());
+            }
+            if n < PAGE_SIZE as usize || page >= p.page.total_pages {
+                return Ok(out);
+            }
+        }
+        Err("CPR 里的账号太多，读不完".into())
+    }
+
     /// 发起新建 OpenAI OAuth 账号流程（不带 `accountId`，`name` 为邮箱）。
     /// CPR 将空 `outboundProxyId` 解析为明确直连。
     ///
@@ -234,6 +335,68 @@ mod tests {
         assert_eq!(
             bound(json!({"account": {"outboundProxyEndpoint": "http://1.2.3.4:8080"}})),
             None
+        );
+    }
+
+    #[test]
+    fn sanitize_endpoint_strips_userinfo_and_blanks() {
+        assert_eq!(
+            sanitize_endpoint("  http://10.0.0.1:8080  "),
+            Some("http://10.0.0.1:8080".into())
+        );
+        assert_eq!(
+            sanitize_endpoint("socks5h://user:secret@proxy.example.com:1080/"),
+            Some("socks5h://proxy.example.com:1080/".into())
+        );
+        assert_eq!(
+            sanitize_endpoint("http://user:p@ss:word@1.2.3.4:8080"),
+            Some("http://1.2.3.4:8080".into())
+        );
+        assert_eq!(sanitize_endpoint("   "), None);
+    }
+
+    #[test]
+    fn account_proxy_item_parses_and_cleans_fields() {
+        let saved: AccountProxyItem = serde_json::from_value(json!({
+            "id": "a1",
+            "outboundProxyId": " p1 ",
+            "outboundProxyEndpoint": "socks5h://u:p@127.0.0.1:1080"
+        }))
+        .unwrap();
+        assert_eq!(
+            saved.into_record(),
+            AccountProxyRecord {
+                proxy_id: Some("p1".into()),
+                endpoint: Some("socks5h://127.0.0.1:1080".into()),
+            }
+        );
+
+        let blank_id: AccountProxyItem = serde_json::from_value(json!({
+            "id": "a2",
+            "outboundProxyId": "  ",
+            "outboundProxyEndpoint": " http://192.0.2.1:7890 "
+        }))
+        .unwrap();
+        assert_eq!(
+            blank_id.into_record(),
+            AccountProxyRecord {
+                proxy_id: None,
+                endpoint: Some("http://192.0.2.1:7890".into()),
+            }
+        );
+
+        let direct: AccountProxyItem = serde_json::from_value(json!({
+            "id": "a3",
+            "outboundProxyId": null,
+            "outboundProxyEndpoint": null
+        }))
+        .unwrap();
+        assert_eq!(
+            direct.into_record(),
+            AccountProxyRecord {
+                proxy_id: None,
+                endpoint: None,
+            }
         );
     }
 }

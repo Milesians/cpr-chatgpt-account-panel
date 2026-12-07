@@ -6,11 +6,12 @@ import type { CellState } from '../timeline'
 import { ZButton, ZCheckbox, ZEmpty, ZInput, ZSegmented, ZSelect } from '@codex-proxy/ui'
 import { ChevronRight, Search } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
-import { credentialStateLabel, hasGracePeriod, hasPaymentAnomaly, needsCredentialRelogin } from '../../format'
+import { credentialStateLabel, hasGracePeriod, hasPaymentAnomaly, needsCredentialRelogin, proxyFilterOption, proxySearchText } from '../../format'
 import { ago, rate, span } from '../format'
 import { defaultModels } from '../probe-models'
 import { accountState, blockedLabel, isBlocked, needsAttention, pendingChange, pendingLabel, probeInterval, rank, stateLabel } from '../timeline'
 import ProbeStrip from './ProbeStrip.vue'
+import ProxyCell from './ProxyCell.vue'
 import SubscriptionCell from './SubscriptionCell.vue'
 
 const props = defineProps<{
@@ -41,6 +42,7 @@ const MAX_BATCH = 200
 const search = ref('')
 const filter = ref<'all' | 'attention' | 'blocked' | 'grace' | 'payment' | CellState>('all')
 const plan = ref('')
+const proxyFilter = ref('')
 const sort = ref<'state' | 'name' | 'rate' | 'grace'>('state')
 const selectedIds = ref<string[]>([])
 const expandedStrip = ref(false)
@@ -84,6 +86,28 @@ const stateOf = (a: OverviewAccount) => states.value.get(a.id) ?? 'empty'
 const planOf = (a: OverviewAccount) => (a.plan_type || 'unknown').toLowerCase()
 const plans = computed(() => [...new Set(all.value.map(planOf))].sort())
 const planOptions = computed(() => [{ label: '全部类型', value: '' }, ...plans.value.map(p => ({ label: p === 'unknown' ? '未知类型' : p.toUpperCase(), value: p }))])
+const proxyOptions = computed(() => {
+  const map = new Map<string, string>()
+  for (const a of all.value) {
+    const opt = proxyFilterOption(props.panel.get(a.id)?.proxy)
+    if (opt && !map.has(opt.value))
+      map.set(opt.value, opt.label)
+  }
+  const items = [...map.entries()]
+    .map(([value, label]) => ({ value, label }))
+    .sort((x, y) => {
+      if (x.value === '__direct__')
+        return 1
+      if (y.value === '__direct__')
+        return -1
+      return x.label.localeCompare(y.label, 'zh-CN')
+    })
+  return [{ label: '全部代理', value: '' }, ...items]
+})
+watch(proxyOptions, (opts) => {
+  if (proxyFilter.value && !opts.some(o => o.value === proxyFilter.value))
+    proxyFilter.value = ''
+})
 const paymentProblem = (a: OverviewAccount) => {
   const panel = props.panel.get(a.id)
   return !!panel && (hasPaymentAnomaly(panel) || ['expired', 'inactive'].includes(panel.payment?.subscription_status ?? ''))
@@ -129,8 +153,11 @@ function matches(a: OverviewAccount) {
     return false
   if (plan.value && planOf(a) !== plan.value)
     return false
+  const proxy = props.panel.get(a.id)?.proxy
+  if (proxyFilter.value && proxyFilterOption(proxy)?.value !== proxyFilter.value)
+    return false
   const q = search.value.trim().toLowerCase()
-  return !q || `${a.email ?? ''} ${a.name}`.toLowerCase().includes(q)
+  return !q || `${a.email ?? ''} ${a.name} ${proxySearchText(proxy)}`.toLowerCase().includes(q)
 }
 const rateValue = (a: OverviewAccount) => a.rate.judged ? a.rate.ok / a.rate.judged : 2
 const name = (a: OverviewAccount) => a.email || a.name
@@ -239,8 +266,9 @@ function schedule(a: OverviewAccount) {
   <section class="probe-monitor-list" :aria-busy="loading" :data-strip-expanded="expandedStrip">
     <div class="probe-monitor-toolbar">
       <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-        <ZInput v-model="search" placeholder="搜索名称或邮箱" clearable class="monitor-search" aria-label="搜索账号"><template #prefix><Search :size="15" aria-hidden="true" /></template></ZInput>
+        <ZInput v-model="search" placeholder="搜索名称、邮箱或代理" clearable class="monitor-search" aria-label="搜索账号"><template #prefix><Search :size="15" aria-hidden="true" /></template></ZInput>
         <ZSelect v-if="plans.length > 1" v-model="plan" :options="planOptions" class="w-32" aria-label="账号类型" />
+        <ZSelect v-if="proxyOptions.length > 2" v-model="proxyFilter" :options="proxyOptions" class="w-40" aria-label="绑定代理" />
         <ZSelect v-model="sort" :options="sorts" class="w-36" aria-label="排序" />
       </div>
       <div class="probe-range-controls">
@@ -251,6 +279,7 @@ function schedule(a: OverviewAccount) {
     <div class="probe-monitor-head">
       <ZCheckbox v-model="allSelected" :indeterminate="!allSelected && selectable.some(id => selectedIds.includes(id))" :disabled="!selectable.length" :aria-label="`全选筛选出的 ${selectable.length} 个账号`" />
       <span class="head-account">{{ accounts.length }} 个账号<template v-if="accounts.length !== all.length"> / 共 {{ all.length }}</template></span>
+      <span class="head-proxy">代理</span>
       <span class="head-strip">测票探针 · 最近 {{ rangeLabel }}</span>
       <span class="head-rate">正常率</span>
       <span class="head-subscription">订阅与账单</span>
@@ -277,6 +306,7 @@ function schedule(a: OverviewAccount) {
           <span v-if="warning(a)" class="row-warning" :title="warning(a)!.detail">{{ warning(a)!.text }}</span>
         </span>
       </button>
+      <ProxyCell :account="panel.get(a.id)" :supported="a.supported" :reading="panelLoading" />
       <div class="monitor-strip">
         <ProbeStrip v-if="overview && probeById.has(a.id)" :range="overview.range" :cells="a.strip" :interval-ms="probeInterval(a, overview.config.min_interval_minutes)" :account-id="a.id" method="turnstate" @open="run => emit('open', a.id, run)" />
       </div>

@@ -85,6 +85,10 @@ pub struct FakeHost {
     pub last_oauth_state: String,
     /// 假的 CPR 管理接口（经 `host.http.dispatch` 调宿主路由）
     pub cpr_account_proxies: HashMap<String, Option<String>>,
+    /// 账号绑定的内联/脱敏代理地址（未显式设置且有 `cpr_account_proxies` 时默认为 `http://10.0.0.1:8080`）
+    pub cpr_account_proxy_endpoints: HashMap<String, Option<String>>,
+    pub cpr_admin_denied: bool,
+    pub cpr_proxies_fail: bool,
     /// 代理池：(ID, 名称, 是否启用)
     pub cpr_proxies: Vec<(String, String, bool)>,
     pub cpr_admin_calls: Vec<String>,
@@ -159,8 +163,59 @@ impl FakeHost {
                 "dispatch must not carry credentials: {name}"
             );
         }
+        if self.cpr_admin_denied {
+            return (
+                403,
+                json!({"code": 403, "message": "forbidden", "data": null}),
+            );
+        }
         let ok = |data: Value| (200, json!({"code": 200, "message": "ok", "data": data}));
         match (method.as_str(), path.as_str()) {
+            ("GET", "/api/admin/accounts") => {
+                assert!(url.contains("provider=openai"));
+                let q = url
+                    .split_once('?')
+                    .map(|(_, q)| cpr_chatgpt_account_panel::api::parse_query(q))
+                    .unwrap_or_default();
+                let page = q
+                    .get("page")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let page_size = q
+                    .get("pageSize")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(200)
+                    .max(1);
+                let openai: Vec<&Value> = self
+                    .accounts
+                    .iter()
+                    .filter(|a| a["provider_id"] == "openai")
+                    .collect();
+                let total_pages = openai.len().div_ceil(page_size);
+                let start = (page - 1).saturating_mul(page_size);
+                let items: Vec<Value> = openai
+                    .into_iter()
+                    .skip(start)
+                    .take(page_size)
+                    .map(|a| {
+                        let id = a["account_id"].as_str().unwrap().to_owned();
+                        let proxy = self.cpr_account_proxies.get(&id).cloned().unwrap_or(None);
+                        let endpoint = match self.cpr_account_proxy_endpoints.get(&id) {
+                            Some(ep) => ep.clone(),
+                            None => proxy.as_ref().map(|_| "http://10.0.0.1:8080".to_owned()),
+                        };
+                        json!({
+                            "id": id,
+                            "name": a["name"],
+                            "provider": "openai",
+                            "outboundProxyId": proxy,
+                            "outboundProxyEndpoint": endpoint,
+                        })
+                    })
+                    .collect();
+                ok(json!({"items": items, "page": {"totalPages": total_pages}}))
+            }
             ("GET", "/api/admin/accounts/detail") => {
                 let (_, q) = url.split_once('?').expect("detail needs accountId");
                 let id = cpr_chatgpt_account_panel::api::parse_query(q)
@@ -519,6 +574,9 @@ impl FakeHost {
             }
             "host.proxies.list" => {
                 assert_eq!(params, &json!({}));
+                if self.cpr_proxies_fail {
+                    return Err(PluginFault::new(ErrorCode::Upstream, "proxies unavailable"));
+                }
                 let req: Value = serde_json::from_slice(payload).unwrap();
                 assert!(req["page"].as_u64().unwrap() >= 1);
                 let size = req["page_size"].as_u64().unwrap();
