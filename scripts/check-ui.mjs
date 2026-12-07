@@ -87,6 +87,10 @@ const mockAccounts = [
       endpoint: 'socks5h://198.51.100.12:1080',
       enabled: true,
     },
+    groups: [
+      { id: 'grp-prod', name: '主力池', color: '#22C55EFF', enabled: true },
+      { id: 'grp-auto', name: '测票正常', color: '#10B981FF', enabled: true },
+    ],
     blocker: null,
   },
   {
@@ -138,6 +142,9 @@ const mockAccounts = [
       endpoint: 'http://203.0.113.8:8080',
       enabled: false,
     },
+    groups: [
+      { id: 'grp-bak', name: '备用组', color: '#3B82F6FF', enabled: false },
+    ],
     blocker: null,
   },
   {
@@ -161,6 +168,9 @@ const mockAccounts = [
       kind: 'inline',
       endpoint: 'http://192.0.2.44:7890',
     },
+    groups: [
+      { id: 'grp-prod', name: '主力池', color: '#22C55EFF', enabled: true },
+    ],
     blocker: {
       code: 'token_expired',
       message: '访问令牌已过期，需要重新登录',
@@ -181,6 +191,7 @@ const mockAccounts = [
     proxy: {
       kind: 'direct',
     },
+    groups: [],
     blocker: {
       code: 'token_expired',
       message: '访问令牌已过期，请先重新登录',
@@ -524,6 +535,66 @@ window.codexProxyPlugin = {
     const query = Object.fromEntries(new URLSearchParams(input.query || ''));
     const payload = input.body ? JSON.parse(input.body) : {};
     if (fn === 'api/accounts') return __reply(__MOCK__.accounts);
+    if (fn === 'api/accounts/batch-update') {
+      (window.__BATCH_ACCOUNT_UPDATE__ ||= []).push(payload);
+      const cprGroups = [
+        { id: 'grp-prod', name: '主力池', color: '#22C55EFF', enabled: true, plugin: false },
+        { id: 'grp-bak', name: '备用组', color: '#3B82F6FF', enabled: false, plugin: false },
+        { id: 'grp-auto', name: '测票正常', color: '#10B981FF', enabled: true, plugin: true },
+      ];
+      const proxyCatalog = {
+        'px-new': { id: 'px-new', name: '新加坡 新线路', endpoint: 'socks5h://203.0.113.50:1080', enabled: true },
+        'px-tokyo': { id: 'px-tokyo', name: '东京 住宅', endpoint: 'http://203.0.113.51:8080', enabled: true },
+        'proxy-us-1': { id: 'proxy-us-1', name: '美国住宅-LAX', endpoint: 'socks5h://198.51.100.12:1080', enabled: true },
+      };
+      const ids = payload.accountIds || [];
+      const addIds = payload.addGroupIds || [];
+      const removeSet = new Set(payload.removeGroupIds || []);
+      let groupsChanged = 0;
+      for (const id of ids) {
+        const acct = __MOCK__.accounts.accounts.find(a => a.id === id);
+        if (!acct) continue;
+        if ('outboundProxyId' in payload) {
+          if (!payload.outboundProxyId) {
+            acct.proxy = { kind: 'direct' };
+          } else {
+            const p = proxyCatalog[payload.outboundProxyId];
+            acct.proxy = p ? { kind: 'saved', ...p } : { kind: 'saved', id: payload.outboundProxyId, enabled: true };
+          }
+        }
+        if (typeof payload.enabled === 'boolean') {
+          acct.enabled = payload.enabled;
+          const ov = __MOCK__.probe.overview.accounts.find(a => a.id === id);
+          if (ov) ov.enabled = payload.enabled;
+          const li = __MOCK__.loginOverview.accounts.find(a => a.accountId === id);
+          if (li) li.enabled = payload.enabled;
+        }
+        if (addIds.length || removeSet.size) {
+          const prev = acct.groups || [];
+          const prevIds = new Set(prev.map(g => g.id));
+          const next = prev.filter(g => !removeSet.has(g.id));
+          for (const gid of addIds) {
+            if (!next.some(g => g.id === gid)) {
+              const found = cprGroups.find(g => g.id === gid);
+              if (found) next.push({ id: found.id, name: found.name, color: found.color, enabled: found.enabled });
+            }
+          }
+          const nextIds = new Set(next.map(g => g.id));
+          const changed = prevIds.size !== nextIds.size || [...nextIds].some(gid => !prevIds.has(gid));
+          if (changed) {
+            acct.groups = next;
+            groupsChanged += 1;
+          }
+        }
+      }
+      return __reply({
+        ok: true,
+        updated: ids.length,
+        proxyChanged: 'outboundProxyId' in payload,
+        ...(typeof payload.enabled === 'boolean' ? { enabled: payload.enabled } : {}),
+        groupsChanged,
+      });
+    }
     if (fn === 'api/probe/schedules/batch') {
       (window.__BATCH_SCHEDULE__ ||= []).push(payload);
       const ids = payload.account_ids || [];
@@ -536,6 +607,26 @@ window.codexProxyPlugin = {
         if (typeof payload.interval_minutes === 'number') sched.interval_minutes = payload.interval_minutes;
       }
       return __reply({ updated: ids.length });
+    }
+    if (fn === 'api/probe/account') {
+      const targetId = query.id || 'acc-work';
+      if (targetId === 'acc-work') return __reply(__MOCK__.probe.account);
+      const base = __MOCK__.probe.account.account;
+      const acct = __MOCK__.accounts.accounts.find(a => a.id === targetId);
+      if (acct) {
+        return __reply({
+          config: __MOCK__.probe.account.config,
+          account: {
+            ...base,
+            ...acct,
+            health: null,
+            methods: {
+              turnstate: { ...base.methods.turnstate, health: null, runs: [], daily: [] },
+              modeltrace: { ...base.methods.modeltrace, health: null, runs: [], daily: [] },
+            },
+          },
+        });
+      }
     }
     if (fn.startsWith('api/probe/') && __MOCK__.probe[fn.slice('api/probe/'.length)])
       return __reply(__MOCK__.probe[fn.slice('api/probe/'.length)]);
@@ -611,6 +702,11 @@ window.codexProxyPlugin = {
       { id: 'px-new', name: '新加坡 新线路', enabled: true },
       { id: 'px-tokyo', name: '东京 住宅', enabled: true },
     ] });
+    if (fn === 'api/probe/groups/cpr') return __reply({ groups: [
+      { id: 'grp-prod', name: '主力池', color: '#22C55EFF', enabled: true, plugin: false },
+      { id: 'grp-bak', name: '备用组', color: '#3B82F6FF', enabled: false, plugin: false },
+      { id: 'grp-auto', name: '测票正常', color: '#10B981FF', enabled: true, plugin: true },
+    ] });
     if (fn === 'api/login/import') {
       (window.__IMPORTS__ ||= []).push(payload);
       if (payload.email === 'new-team@acme.io' && !payload.workspaceId) {
@@ -619,7 +715,41 @@ window.codexProxyPlugin = {
           { kind: 'workspace', id: 'ws-acme', name: 'Acme' },
         ] } } }, 409);
       }
-      return __reply({ ok: true, accountId: 'acct_new_' + window.__IMPORTS__.length, email: payload.email, kind: payload.kind });
+      const existing = __MOCK__.accounts.accounts.find(a => a.email === payload.email && a.kind === payload.kind);
+      const createdId = existing ? existing.id : ('acct_new_' + window.__IMPORTS__.length);
+      if (!payload.replaceExisting && !existing) {
+        const cprGroups = [
+          { id: 'grp-prod', name: '主力池', color: '#22C55EFF', enabled: true },
+          { id: 'grp-bak', name: '备用组', color: '#3B82F6FF', enabled: false },
+        ];
+        const groups = (Array.isArray(payload.groupIds) ? payload.groupIds : [])
+          .map(gid => cprGroups.find(g => g.id === gid))
+          .filter(Boolean);
+        __MOCK__.accounts.accounts.push({
+          id: createdId,
+          name: payload.email,
+          email: payload.email,
+          plan_type: payload.kind === 'team' ? 'team' : 'plus',
+          kind: payload.kind === 'team' ? 'team' : 'personal',
+          enabled: true,
+          credential_state: 'ready',
+          access_token_expires_at_ms: Date.now() + 7 * 86400000,
+          quota: null,
+          usage: null,
+          payment: null,
+          proxy: payload.proxyId ? { kind: 'saved', id: payload.proxyId, name: '新加坡 新线路', enabled: true } : { kind: 'direct' },
+          groups,
+          blocker: null,
+        });
+      }
+      return __reply({
+        ok: true,
+        accountId: createdId,
+        email: payload.email,
+        kind: payload.kind,
+        autoLoginEnabled: Boolean(payload.autoLoginEnabled),
+        groupIds: Array.isArray(payload.groupIds) ? payload.groupIds : [],
+      });
     }
     if (fn === 'api/login/oauth/start') return __reply(__MOCK__.oauthStart);
     if (fn === 'api/login/run') {
@@ -849,7 +979,37 @@ try {
     const restored = document.querySelectorAll('.probe-monitor-row').length;
     return { matched, restored };
   `)
+  assert.match(proxySearchResult.matched[0], /acc-work/)
   assert.deepEqual(proxySearchResult, { matched: ['acc-work'], restored: 4 }, '搜索框应支持按代理名称筛选')
+
+  // 验证分组标签展示、按分组名称搜索及点击代理单元格快捷筛选/重置筛选
+  const groupAndProxyQuickFilter = await evaluate(`
+    const workRow = document.querySelector('[data-account="acc-work"]');
+    const hasGroupPills = workRow.innerText.includes('主力池') && workRow.innerText.includes('测票正常');
+    const searchInput = document.querySelector('.monitor-search input') || document.querySelector('input[aria-label="搜索账号"]');
+    searchInput.value = '主力池';
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await new Promise(r => setTimeout(r, 80));
+    const groupSearchMatched = [...document.querySelectorAll('.probe-monitor-row')].map(el => el.dataset.account);
+    const resetBtn = [...document.querySelectorAll('.probe-monitor-toolbar button')].find(b => b.textContent.trim() === '重置筛选');
+    resetBtn.click();
+    await new Promise(r => setTimeout(r, 80));
+
+    const proxyBtn = workRow.querySelector('button.proxy-cell');
+    proxyBtn.click();
+    await new Promise(r => setTimeout(r, 80));
+    const afterProxyClick = [...document.querySelectorAll('.probe-monitor-row')].map(el => el.dataset.account);
+    const proxyActive = proxyBtn.getAttribute('aria-pressed');
+    proxyBtn.click();
+    await new Promise(r => setTimeout(r, 80));
+    const afterProxyToggleOff = document.querySelectorAll('.probe-monitor-row').length;
+    return { hasGroupPills, groupSearchMatched, afterProxyClick, proxyActive, afterProxyToggleOff };
+  `)
+  assert.equal(groupAndProxyQuickFilter.hasGroupPills, true, '列表行应展示所属分组标签')
+  assert.deepEqual(groupAndProxyQuickFilter.groupSearchMatched, ['acc-work', 'acc-expired-saved'], '搜索框应支持按分组名筛选')
+  assert.deepEqual(groupAndProxyQuickFilter.afterProxyClick, ['acc-work'], '点击代理单元格应按该代理筛选')
+  assert.equal(groupAndProxyQuickFilter.proxyActive, 'true', '激活按代理筛选后单元格应标为选中')
+  assert.equal(groupAndProxyQuickFilter.afterProxyToggleOff, 4, '再次点击同一代理单元格应取消筛选')
 
   const expanded = await evaluate(`
     const toggle = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === '展开探针');
@@ -986,6 +1146,7 @@ try {
   `)
   assert.equal(batchDialogState.open, true, '点击批量设置应打开弹窗')
   assert.equal(batchDialogState.hasSections, true, '批量设置弹窗应同时包含自动重登和自动测票分区')
+  assert.equal(await evaluate(`return document.querySelector('[role="dialog"]').innerText.includes('代理、分组与状态');`), true, '批量设置弹窗应包含代理、分组与状态分区')
   assert.equal(batchDialogState.initialDisabled, true, '未选择任何修改时提交按钮应禁用')
   assert.match(batchDialogState.afterAutoClick.text, /将跳过 1 个未存密码的账号，为其余 3 个账号开启自动重登/)
   assert.equal(batchDialogState.afterAutoClick.applyDisabled, false, '选择开启自动重登后应可提交')
@@ -1041,6 +1202,43 @@ try {
   assert.doesNotMatch(batchDisabled.codexText, /自动重登/)
   assert.match(batchDisabled.workText, /自动重登/)
 
+  // 验证批量设置「代理、分组与状态」（切代理 + 增量加入分组并保留原分组）
+  const batchProxyAndGroups = await evaluate(`
+    document.querySelector('[data-account="acc-codex"] input[type="checkbox"]').click();
+    document.querySelector('[data-account="acc-expired"] input[type="checkbox"]').click();
+    await new Promise(r => setTimeout(r, 80));
+    [...document.querySelectorAll('.probe-selection-bar button')].find(b => b.textContent.trim() === '批量设置').click();
+    await new Promise(r => setTimeout(r, 150));
+    const dlg = [...document.querySelectorAll('[role="dialog"]')].find(el => !el.closest('[inert]') && el.textContent.includes('批量设置'));
+    const proxySel = dlg.querySelector('select[aria-label="批量绑定代理"]');
+    proxySel.value = 'px-new';
+    proxySel.dispatchEvent(new Event('change', { bubbles: true }));
+    const addInput = dlg.querySelector('input[aria-label="批量加入分组"]');
+    addInput.click();
+    await new Promise(r => setTimeout(r, 120));
+    const opt = [...document.querySelectorAll('[role="listbox"] [role="option"]')].find(el => el.textContent.includes('主力池'));
+    opt.click();
+    await new Promise(r => setTimeout(r, 60));
+    addInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await new Promise(r => setTimeout(r, 80));
+    [...dlg.querySelectorAll('button')].find(b => b.textContent.includes('应用到 2 个账号')).click();
+    await new Promise(r => setTimeout(r, 220));
+    [...document.querySelectorAll('.probe-selection-bar button')].find(b => b.textContent.trim() === '清空')?.click();
+    await new Promise(r => setTimeout(r, 60));
+    return {
+      notice: document.querySelector('.probe-banner-ok')?.innerText || '',
+      codexText: document.querySelector('[data-account="acc-codex"]')?.innerText || '',
+      expiredText: document.querySelector('[data-account="acc-expired"]')?.innerText || '',
+      req: window.__BATCH_ACCOUNT_UPDATE__?.at(-1),
+    };
+  `)
+  assert.match(batchProxyAndGroups.notice, /已将 2 个账号代理切为「新加坡 新线路」；已调整 2 个账号的分组/)
+  assert.match(batchProxyAndGroups.codexText, /新加坡 新线路/)
+  assert.match(batchProxyAndGroups.codexText, /备用组/)
+  assert.match(batchProxyAndGroups.codexText, /主力池/)
+  assert.match(batchProxyAndGroups.expiredText, /新加坡 新线路/)
+  assert.deepEqual(batchProxyAndGroups.req.addGroupIds, ['grp-prod'])
+
   const probeDetail = await evaluate(`
     const row = document.querySelector('[data-account="acc-work"]');
     row.querySelector('.monitor-account').click();
@@ -1049,7 +1247,43 @@ try {
   `)
   assert.match(probeDetail, /alpha@acme\.io/)
   assert.match(probeDetail, /测票当前判定.*降智/s)
+  assert.match(probeDetail, /代理：美国住宅-LAX/, '详情顶栏应显示当前绑定代理')
+  assert.match(probeDetail, /主力池/, '详情顶栏应显示当前所属分组')
+  const singleConfigCheck = await evaluate(`
+    const btn = [...document.querySelectorAll('.detail-header-bar button')].find(b => b.textContent.trim() === '调整代理/分组');
+    btn.click();
+    await new Promise(r => setTimeout(r, 140));
+    const dlg = [...document.querySelectorAll('[role="dialog"]')].find(el => !el.closest('[inert]') && el.textContent.includes('账号设置'));
+    const hasSave = Boolean([...(dlg?.querySelectorAll('button') || [])].find(b => b.textContent.trim() === '保存设置'));
+    const cancel = [...(dlg?.querySelectorAll('button') || [])].find(b => b.textContent.trim() === '取消');
+    cancel?.click();
+    await new Promise(r => setTimeout(r, 120));
+    return { open: Boolean(dlg), hasSave };
+  `)
+  assert.deepEqual(singleConfigCheck, { open: true, hasSave: true }, '详情顶栏应可打开单账号设置弹窗')
   await assertNoClippedButtons('390px 探测详情')
+
+  // 验证过期账号详情页受阻横幅上的「免输重登 / 去重新登录」快捷入口
+  const blockedShortcutCheck = await evaluate(`
+    document.querySelector('button[aria-label="返回列表"]').click();
+    await new Promise(r => setTimeout(r, 100));
+    document.querySelector('[data-account="acc-expired-saved"] .subscription-cell').click();
+    await new Promise(r => setTimeout(r, 160));
+    const banner = document.querySelector('[aria-labelledby="billing-title"] .banner-warn');
+    const text = banner?.innerText || '';
+    const goBtn = [...(banner?.querySelectorAll('button') || [])].find(b => b.textContent.includes('去重新登录'));
+    goBtn?.click();
+    await new Promise(r => setTimeout(r, 160));
+    return {
+      text,
+      hasReloginBtn: text.includes('免输重登'),
+      hasGoBtn: Boolean(goBtn),
+      landedOnLogin: Boolean(document.querySelector('#account-login-section')),
+    };
+  `)
+  assert.equal(blockedShortcutCheck.hasReloginBtn, true, '订阅受阻横幅应直接提供免输重登入口')
+  assert.equal(blockedShortcutCheck.hasGoBtn, true, '订阅受阻横幅应直接提供去重新登录入口')
+  assert.equal(blockedShortcutCheck.landedOnLogin, true, '点击去重新登录应直达登录与设备标签页')
 
   await evaluate(`
     document.querySelector('button[aria-label="返回列表"]').click();
@@ -1242,6 +1476,42 @@ try {
   assert.match(proxyPick.options[0].text, /直连/)
   assert.deepEqual(proxyPick.options.map(o => o.disabled), [false, true, false, false], '直连可选，停用的代理不能选')
 
+  const importOptionsCheck = await evaluate(`
+    const groupInput = document.querySelector('input[aria-label="新账号分组"]');
+    const autoCheck = [...document.querySelectorAll('.cp-check-label')]
+      .find(el => el.textContent.includes('开启 401 / 令牌过期时自动重登一次'))
+      ?.querySelector('input[type="checkbox"]');
+    if (!groupInput || !autoCheck) throw new Error('missing import group or auto-login controls');
+    const autoInitial = autoCheck.checked;
+    groupInput.click();
+    await new Promise(r => setTimeout(r, 120));
+    const options = [...document.querySelectorAll('[role="listbox"] [role="option"]')].map(el => ({
+      text: el.textContent.trim(),
+      disabled: el.disabled,
+      el,
+    }));
+    const prod = options.find(o => o.text.includes('主力池'));
+    const pluginGroup = options.find(o => o.text.includes('测票正常'));
+    prod?.el.click();
+    await new Promise(r => setTimeout(r, 60));
+    groupInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await new Promise(r => setTimeout(r, 80));
+    autoCheck.click();
+    await new Promise(r => setTimeout(r, 60));
+    return {
+      autoInitial,
+      autoAfter: autoCheck.checked,
+      hasProd: Boolean(prod),
+      pluginDisabled: Boolean(pluginGroup?.disabled),
+      selectedLabel: document.querySelector('.z-select')?.innerText || '',
+    };
+  `)
+  assert.equal(importOptionsCheck.autoInitial, false, '导入自动重登开关默认不勾选')
+  assert.equal(importOptionsCheck.autoAfter, true, '可以勾选导入后开启自动重登')
+  assert.equal(importOptionsCheck.hasProd, true, '分组选择器应列出 CPR 分组')
+  assert.equal(importOptionsCheck.pluginDisabled, true, '插件自动维护分组应标记不可选')
+  assert.match(importOptionsCheck.selectedLabel, /主力池/)
+
   await capture('10-login-import-light', 1440, 1100, 'light')
   await capture('11-login-import-dark', 1440, 1100, 'dark')
   await capture('12-login-import-390px', 390, 1380, 'light')
@@ -1258,6 +1528,7 @@ try {
     return { buttons, imports: window.__IMPORTS__ };
   `)
   assert.ok(choiceState.imports.every(i => i.proxyId === 'px-new' && !('viaAccountId' in i)), '导入带所选代理，不再带借道账号')
+  assert.ok(choiceState.imports.every(i => JSON.stringify(i.groupIds) === JSON.stringify(['grp-prod']) && i.autoLoginEnabled === true), '导入请求应带上所选分组和自动重登开关')
   assert.ok(choiceState.buttons.includes('个人') && choiceState.buttons.includes('Acme'), '多工作区时给出可点选的候选')
   await capture('15-login-import-choices', 1440, 1100, 'light')
   await evaluate(`
@@ -1268,6 +1539,10 @@ try {
   const retried = await evaluate(`return { last: window.__IMPORTS__.at(-1), text: document.body.textContent }`)
   assert.equal(retried.last.workspaceId, 'ws-acme', '点候选后带着工作区 ID 重试')
   assert.equal(retried.last.email, 'new-team@acme.io')
+  assert.deepEqual(retried.last.groupIds, ['grp-prod'])
+  assert.equal(retried.last.autoLoginEnabled, true)
+  assert.match(retried.text, /已加入 1 个分组/)
+  assert.match(retried.text, /已开启自动重登/)
 
   const direct = await evaluate(`
     const select = document.querySelector('select[aria-label="新账号出口"]');
@@ -1281,6 +1556,15 @@ try {
   assert.equal(direct.imports.length, 2)
   assert.ok(direct.imports.every(i => i.proxyId === ''))
   assert.equal(direct.egress, '', '刷新代理列表后保留用户选的直连')
+
+  // 点击导入成功行的「查看详情」，应跳转到新建账号的详情页
+  const jumpToImportedDetail = await evaluate(`
+    const viewBtn = [...document.querySelectorAll('.import-preview-row button')].find(b => b.textContent.trim() === '查看详情');
+    viewBtn.click();
+    await new Promise(r => setTimeout(r, 200));
+    return { title: document.querySelector('.detail-header-bar h1')?.textContent.trim() || '' };
+  `)
+  assert.equal(jumpToImportedDetail.title, 'new-plus@acme.io', '点击查看详情应进入新导入账号的详情页')
 
   assert.deepEqual(errors, [], `页面运行不应有未捕获异常: ${errors.join('; ')}`)
   console.log('UI check passed. Generated screenshots:')

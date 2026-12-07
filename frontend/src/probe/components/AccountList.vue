@@ -1,12 +1,22 @@
 <script setup lang="ts">
-import type { Account } from '../../api'
+import type { Account, AccountGroup } from '../../api'
 import type { AccountLoginStatus } from '../../login/helpers'
 import type { Overview, OverviewAccount } from '../api'
 import type { CellState } from '../timeline'
 import { ZButton, ZCheckbox, ZEmpty, ZInput, ZSegmented, ZSelect } from '@codex-proxy/ui'
 import { ChevronRight, Search } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
-import { credentialStateLabel, hasGracePeriod, hasPaymentAnomaly, needsCredentialRelogin, proxyFilterOption, proxySearchText } from '../../format'
+import {
+  credentialStateLabel,
+  groupFilterOption,
+  groupSearchText,
+  hasGracePeriod,
+  hasPaymentAnomaly,
+  needsCredentialRelogin,
+  normalizeGroupColor,
+  proxyFilterOption,
+  proxySearchText,
+} from '../../format'
 import { ago, rate, span } from '../format'
 import { defaultModels } from '../probe-models'
 import { accountState, blockedLabel, isBlocked, needsAttention, pendingChange, pendingLabel, probeInterval, rank, stateLabel } from '../timeline'
@@ -43,6 +53,7 @@ const search = ref('')
 const filter = ref<'all' | 'attention' | 'blocked' | 'grace' | 'payment' | CellState>('all')
 const plan = ref('')
 const proxyFilter = ref('')
+const groupFilter = ref('')
 const sort = ref<'state' | 'name' | 'rate' | 'grace'>('state')
 const selectedIds = ref<string[]>([])
 const expandedStrip = ref(false)
@@ -108,6 +119,54 @@ watch(proxyOptions, (opts) => {
   if (proxyFilter.value && !opts.some(o => o.value === proxyFilter.value))
     proxyFilter.value = ''
 })
+const groupOptions = computed(() => {
+  const map = new Map<string, AccountGroup>()
+  let hasUngrouped = false
+  for (const a of all.value) {
+    const groups = props.panel.get(a.id)?.groups
+    if (!groups)
+      continue
+    if (!groups.length) {
+      hasUngrouped = true
+      continue
+    }
+    for (const g of groups) {
+      if (!map.has(g.id))
+        map.set(g.id, g)
+    }
+  }
+  const items = [...map.values()]
+    .map(g => ({ raw: g, opt: groupFilterOption(g) }))
+    .sort((x, y) => Number(y.raw.enabled) - Number(x.raw.enabled) || x.opt.label.localeCompare(y.opt.label, 'zh-CN'))
+    .map(x => x.opt)
+  if (hasUngrouped)
+    items.push({ value: '__ungrouped__', label: '未分组' })
+  return [{ label: '全部分组', value: '' }, ...items]
+})
+watch(groupOptions, (opts) => {
+  if (groupFilter.value && !opts.some(o => o.value === groupFilter.value))
+    groupFilter.value = ''
+})
+const hasActiveFilters = computed(() =>
+  filter.value !== 'all' || !!search.value.trim() || !!plan.value || !!proxyFilter.value || !!groupFilter.value,
+)
+function resetFilters() {
+  filter.value = 'all'
+  search.value = ''
+  plan.value = ''
+  proxyFilter.value = ''
+  groupFilter.value = ''
+}
+function toggleProxyFilter(a: OverviewAccount) {
+  const val = proxyFilterOption(props.panel.get(a.id)?.proxy)?.value
+  if (!val)
+    return
+  proxyFilter.value = proxyFilter.value === val ? '' : val
+}
+const accountGroups = (id: string) => props.panel.get(id)?.groups ?? []
+const visibleGroups = (id: string) => accountGroups(id).slice(0, 2)
+const extraGroupsCount = (id: string) => Math.max(0, accountGroups(id).length - 2)
+const groupsTooltip = (groups: AccountGroup[]) => groups.map(g => g.enabled ? g.name : `${g.name}（已停用）`).join('、')
 const paymentProblem = (a: OverviewAccount) => {
   const panel = props.panel.get(a.id)
   return !!panel && (hasPaymentAnomaly(panel) || ['expired', 'inactive'].includes(panel.payment?.subscription_status ?? ''))
@@ -153,11 +212,24 @@ function matches(a: OverviewAccount) {
     return false
   if (plan.value && planOf(a) !== plan.value)
     return false
-  const proxy = props.panel.get(a.id)?.proxy
+  const acct = props.panel.get(a.id)
+  const proxy = acct?.proxy
   if (proxyFilter.value && proxyFilterOption(proxy)?.value !== proxyFilter.value)
     return false
+  const groups = acct?.groups
+  if (groupFilter.value) {
+    if (groupFilter.value === '__ungrouped__') {
+      if (!groups || groups.length > 0)
+        return false
+    }
+    else if (groupFilter.value.startsWith('group:')) {
+      const gid = groupFilter.value.slice('group:'.length)
+      if (!groups?.some(g => g.id === gid))
+        return false
+    }
+  }
   const q = search.value.trim().toLowerCase()
-  return !q || `${a.email ?? ''} ${a.name} ${proxySearchText(proxy)}`.toLowerCase().includes(q)
+  return !q || `${a.email ?? ''} ${a.name} ${proxySearchText(proxy)} ${groupSearchText(groups)}`.toLowerCase().includes(q)
 }
 const rateValue = (a: OverviewAccount) => a.rate.judged ? a.rate.ok / a.rate.judged : 2
 const name = (a: OverviewAccount) => a.email || a.name
@@ -266,10 +338,12 @@ function schedule(a: OverviewAccount) {
   <section class="probe-monitor-list" :aria-busy="loading" :data-strip-expanded="expandedStrip">
     <div class="probe-monitor-toolbar">
       <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-        <ZInput v-model="search" placeholder="搜索名称、邮箱或代理" clearable class="monitor-search" aria-label="搜索账号"><template #prefix><Search :size="15" aria-hidden="true" /></template></ZInput>
+        <ZInput v-model="search" placeholder="搜索名称、邮箱、代理或分组" clearable class="monitor-search" aria-label="搜索账号"><template #prefix><Search :size="15" aria-hidden="true" /></template></ZInput>
         <ZSelect v-if="plans.length > 1" v-model="plan" :options="planOptions" class="w-32" aria-label="账号类型" />
         <ZSelect v-if="proxyOptions.length > 2" v-model="proxyFilter" :options="proxyOptions" class="w-40" aria-label="绑定代理" />
+        <ZSelect v-if="groupOptions.length > 2" v-model="groupFilter" :options="groupOptions" class="w-40" aria-label="所属分组" />
         <ZSelect v-model="sort" :options="sorts" class="w-36" aria-label="排序" />
+        <button v-if="hasActiveFilters" type="button" class="inline-action-btn" @click="resetFilters">重置筛选</button>
       </div>
       <div class="probe-range-controls">
         <ZSegmented v-model="hours" :options="ranges" size="small" aria-label="时间条范围" />
@@ -286,7 +360,11 @@ function schedule(a: OverviewAccount) {
       <span class="head-actions" />
     </div>
     <div v-if="loading && !overview && !panel.size" class="monitor-loading">正在读取账号…</div>
-    <ZEmpty v-else-if="!accounts.length" class="py-12" :title="all.length ? '没有符合筛选的账号' : 'CPR 里还没有 OpenAI 账号'" />
+    <ZEmpty v-else-if="!accounts.length" class="py-12" :title="all.length ? '没有符合筛选的账号' : 'CPR 里还没有 OpenAI 账号'">
+      <template v-if="all.length && hasActiveFilters" #action>
+        <ZButton size="small" @click="resetFilters">重置筛选</ZButton>
+      </template>
+    </ZEmpty>
     <article v-for="a in accounts" :key="a.id" class="probe-monitor-row" :data-account="a.id" :data-state="stateOf(a)" :data-blocked="isBlocked(a) || undefined">
       <ZCheckbox :model-value="selectedIds.includes(a.id)" :disabled="!a.supported || (selectedIds.length >= MAX_BATCH && !selectedIds.includes(a.id))" :aria-label="`选择 ${name(a)}`" @update:model-value="(v: boolean) => select(a.id, v)" />
       <button type="button" class="monitor-account" @click="emit('open', a.id)">
@@ -300,13 +378,34 @@ function schedule(a: OverviewAccount) {
           <span v-if="a.supported && !a.enabled">已停用</span>
           <span v-else-if="a.supported && probeById.has(a.id)" class="text-z-text-tertiary">{{ lastProbe(a) ? `${lastProbe(a)}探测` : '还没探测' }} · {{ schedule(a) }}</span>
           <span v-if="loginStatus(a.id)?.autoLoginEnabled" class="meta-badge" title="已开启 401 / 令牌过期时自动重登一次">自动重登</span>
+          <span
+            v-for="g in visibleGroups(a.id)"
+            :key="g.id"
+            class="group-pill"
+            :data-disabled="!g.enabled || undefined"
+            :title="g.enabled ? `分组：${g.name}` : `分组：${g.name}（已停用）`"
+          >
+            <i v-if="normalizeGroupColor(g.color)" class="group-dot" :style="{ backgroundColor: normalizeGroupColor(g.color)! }" aria-hidden="true" />
+            <span class="truncate">{{ g.name }}</span>
+          </span>
+          <span
+            v-if="extraGroupsCount(a.id)"
+            class="group-pill"
+            :title="`全部所属分组：${groupsTooltip(accountGroups(a.id))}`"
+          >+{{ extraGroupsCount(a.id) }}</span>
           <span v-if="a.blocked" class="blocked-pill" :data-confirmed="isBlocked(a)" :title="`${a.blocked.message}${isBlocked(a) ? '' : '（持续 30 分钟会发 TG 通知）'}`">{{ isBlocked(a) ? '探测受阻' : '受阻' }} · {{ blockedText(a) }}</span>
           <span v-else-if="credentialNote(a)" class="row-warning">{{ credentialNote(a) }}<template v-if="reloginNeeded(a.id) && !reloginable(a.id)"> · 未存密码</template></span>
           <span v-else-if="reloginNeeded(a.id) && !reloginable(a.id)" class="row-warning">未存密码</span>
           <span v-if="warning(a)" class="row-warning" :title="warning(a)!.detail">{{ warning(a)!.text }}</span>
         </span>
       </button>
-      <ProxyCell :account="panel.get(a.id)" :supported="a.supported" :reading="panelLoading" />
+      <ProxyCell
+        :account="panel.get(a.id)"
+        :supported="a.supported"
+        :reading="panelLoading"
+        :active="!!proxyFilter && proxyFilter === proxyFilterOption(panel.get(a.id)?.proxy)?.value"
+        @filter="toggleProxyFilter(a)"
+      />
       <div class="monitor-strip">
         <ProbeStrip v-if="overview && probeById.has(a.id)" :range="overview.range" :cells="a.strip" :interval-ms="probeInterval(a, overview.config.min_interval_minutes)" :account-id="a.id" method="turnstate" @open="run => emit('open', a.id, run)" />
       </div>

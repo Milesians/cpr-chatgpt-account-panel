@@ -84,6 +84,8 @@ const ERROR_LABELS: Record<string, string> = {
   admin_error: 'CPR 管理接口调用失败',
   proxy_missing: '没选出口',
   proxy_unavailable: '代理不可用',
+  invalid_group: '分组参数无效',
+  group_unavailable: '分组不可用',
   mfa_issue_failed: '发起 2FA 验证失败',
   source_proxy_unavailable: '经代理连不上 OpenAI',
   browser_challenge: '需浏览器验证（Cloudflare）',
@@ -276,4 +278,45 @@ export function loginStageLabel(stage?: string | null): string {
 export function extractLoginStage(details: unknown): string {
   const stage = (details as { stage?: unknown } | undefined)?.stage
   return typeof stage === 'string' ? stage : ''
+}
+
+/** 校验导入页面当前已选中的分组是否有效且非插件自动维护分组 */
+export function validateSelectedImportGroups(
+  selectedIds: string[],
+  groups: { id: string, plugin?: boolean }[],
+): string | null {
+  if (!selectedIds.length)
+    return null
+  const byId = new Map(groups.map(g => [g.id, g]))
+  for (const id of selectedIds) {
+    const group = byId.get(id)
+    if (!group)
+      return '所选分组已移除，请重新选择'
+    if (group.plugin)
+      return '自动分组由插件维护，导入时不可手动选择'
+  }
+  return null
+}
+
+/** 格式化导入行成功后的状态摘要 */
+export function formatImportSuccessMessage(input: {
+  action: 'create' | 'update' | 'manual'
+  accountId: string
+  groupCount?: number
+  autoLoginEnabled?: boolean
+  groupWarning?: string
+}): string {
+  const base = input.action === 'update'
+    ? '已更新令牌与已保存密码/2FA'
+    : input.action === 'manual'
+      ? `手动登录成功 (${input.accountId})`
+      : `已建入 CPR (${input.accountId})`
+  const extras: string[] = []
+  if (input.groupCount && input.groupCount > 0)
+    extras.push(`已加入 ${input.groupCount} 个分组`)
+  if (input.autoLoginEnabled)
+    extras.push('已开启自动重登')
+  const summary = [base, ...extras].join(' · ')
+  const warning = input.groupWarning?.trim()
+  return warning ? `${summary}（加入分组失败：${warning}）` : summary
 }

@@ -89,6 +89,10 @@ pub struct FakeHost {
     pub cpr_account_proxy_endpoints: HashMap<String, Option<String>>,
     pub cpr_admin_denied: bool,
     pub cpr_proxies_fail: bool,
+    pub cpr_groups: Vec<Value>,
+    pub cpr_account_groups: HashMap<String, Vec<String>>,
+    pub cpr_batch_update_calls: Vec<Value>,
+    pub cpr_batch_update_fail: bool,
     /// 代理池：(ID, 名称, 是否启用)
     pub cpr_proxies: Vec<(String, String, bool)>,
     pub cpr_admin_calls: Vec<String>,
@@ -205,12 +209,33 @@ impl FakeHost {
                             Some(ep) => ep.clone(),
                             None => proxy.as_ref().map(|_| "http://10.0.0.1:8080".to_owned()),
                         };
+                        let groups: Vec<Value> = self
+                            .cpr_account_groups
+                            .get(&id)
+                            .into_iter()
+                            .flatten()
+                            .map(|gid| {
+                                self.cpr_groups
+                                    .iter()
+                                    .find(|g| g["id"] == gid.as_str())
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        json!({
+                                            "id": gid,
+                                            "name": gid,
+                                            "color": "#6B7280FF",
+                                            "enabled": true,
+                                        })
+                                    })
+                            })
+                            .collect();
                         json!({
                             "id": id,
                             "name": a["name"],
                             "provider": "openai",
                             "outboundProxyId": proxy,
                             "outboundProxyEndpoint": endpoint,
+                            "groups": groups,
                         })
                     })
                     .collect();
@@ -311,6 +336,97 @@ impl FakeHost {
                 }));
                 self.cpr_account_proxies.insert(id.clone(), proxy_id);
                 ok(json!({ "accountId": id }))
+            }
+            ("GET", "/api/admin/account-groups/options") => {
+                ok(json!({"items": self.cpr_groups, "page": {"totalPages": 1}}))
+            }
+            ("POST", "/api/admin/accounts/batch-update") => {
+                let body: Value = serde_json::from_slice(payload).unwrap();
+                let keys: std::collections::BTreeSet<&str> = body
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                let allowed = std::collections::BTreeSet::from([
+                    "accountIds",
+                    "outboundProxyId",
+                    "enabled",
+                    "groupIds",
+                ]);
+                assert!(
+                    keys.is_subset(&allowed) && keys.contains("accountIds") && keys.len() >= 2,
+                    "unexpected batch-update keys: {body}"
+                );
+                self.cpr_batch_update_calls.push(body.clone());
+                if self.cpr_batch_update_fail {
+                    return (
+                        500,
+                        json!({"code": 500, "message": "batch update failed", "data": null}),
+                    );
+                }
+                let account_ids: Vec<String> = body["accountIds"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|id| id.as_str().unwrap().to_owned())
+                    .collect();
+                if let Some(groups_val) = body.get("groupIds") {
+                    let groups: Vec<String> = groups_val
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|g| g.as_str().unwrap().to_owned())
+                        .collect();
+                    if groups
+                        .iter()
+                        .any(|g| !self.cpr_groups.iter().any(|item| item["id"] == g.as_str()))
+                    {
+                        return (
+                            404,
+                            json!({"code": 404, "message": "account group not found", "data": null}),
+                        );
+                    }
+                    for id in &account_ids {
+                        self.cpr_account_groups.insert(id.clone(), groups.clone());
+                    }
+                }
+                if let Some(proxy_val) = body.get("outboundProxyId") {
+                    let raw = proxy_val.as_str().unwrap();
+                    let next_proxy = if raw.is_empty() {
+                        None
+                    } else {
+                        if !self.cpr_proxies.iter().any(|(pid, _, _)| pid == raw) {
+                            return (
+                                404,
+                                json!({"code": 404, "message": "proxy not found", "data": null}),
+                            );
+                        }
+                        Some(raw.to_owned())
+                    };
+                    for id in &account_ids {
+                        self.cpr_account_proxies
+                            .insert(id.clone(), next_proxy.clone());
+                        if next_proxy.is_none() {
+                            self.cpr_account_proxy_endpoints.insert(id.clone(), None);
+                        } else {
+                            self.cpr_account_proxy_endpoints.remove(id);
+                        }
+                    }
+                }
+                if let Some(enabled_val) = body.get("enabled") {
+                    let enabled = enabled_val.as_bool().unwrap();
+                    for id in &account_ids {
+                        if let Some(acct) = self
+                            .accounts
+                            .iter_mut()
+                            .find(|a| a["account_id"] == id.as_str())
+                        {
+                            acct["enabled"] = json!(enabled);
+                        }
+                    }
+                }
+                ok(json!({"accountIds": body["accountIds"], "configRevision": 2}))
             }
             _ => panic!("plugin called an unexpected CPR admin route: {method} {path}"),
         }
@@ -632,6 +748,27 @@ impl FakeHost {
             "host.http.stream_close" => {
                 self.streams.remove(params["stream"].as_str().unwrap());
                 Ok((json!({}), Vec::new()))
+            }
+            "host.groups.ensure" => {
+                let req: Value = serde_json::from_slice(payload).unwrap();
+                let key = req["resource_key"].as_str().unwrap().to_owned();
+                let name = req["name"].as_str().unwrap().to_owned();
+                let color = req["color"].as_str().unwrap().to_owned();
+                let hex: String = key.bytes().map(|b| format!("{b:02x}")).collect();
+                let gid = format!("grp_{hex:0<32}");
+                let gid = gid[..36].to_owned();
+                if !self.cpr_groups.iter().any(|g| g["id"] == gid) {
+                    self.cpr_groups.push(json!({
+                        "id": gid,
+                        "name": name,
+                        "color": color,
+                        "enabled": true,
+                    }));
+                }
+                Ok((
+                    json!({}),
+                    serde_json::to_vec(&json!({"id": gid, "name": name, "enabled": true})).unwrap(),
+                ))
             }
             "host.log" => {
                 self.check_no_leaks(&params.to_string(), "log");

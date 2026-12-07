@@ -84,6 +84,29 @@ export interface AccountProxy {
   enabled?: boolean
 }
 
+export interface AccountGroup {
+  id: string
+  name: string
+  color?: string
+  enabled: boolean
+}
+
+export interface BatchUpdateAccountsPayload {
+  accountIds: string[]
+  outboundProxyId?: string
+  enabled?: boolean
+  addGroupIds?: string[]
+  removeGroupIds?: string[]
+}
+
+export interface BatchUpdateAccountsResult {
+  ok: boolean
+  updated: number
+  proxyChanged: boolean
+  enabled?: boolean
+  groupsChanged: number
+}
+
 export interface Account {
   id: string
   name: string
@@ -100,6 +123,7 @@ export interface Account {
   usage: UsageSummary | null
   payment: LastPayment | null
   proxy?: AccountProxy | null
+  groups?: AccountGroup[] | null
 }
 
 export interface Window {
@@ -276,6 +300,7 @@ function describeFailure(status: number, code: string, body: string): string {
 
 export const api = {
   accounts: () => call<{ accounts: Account[], checked_at_ms: number }>('GET', 'api/accounts', { include_quota: 'false' }),
+  batchUpdateAccounts: (payload: BatchUpdateAccountsPayload) => call<BatchUpdateAccountsResult>('POST', 'api/accounts/batch-update', undefined, payload),
   usage: (id: string, days: number) => call<{ usage: CodexUsage, summary: UsageSummary }>('GET', 'api/usage', { id, days: String(days) }),
   subscription: (id: string) => call<{ subscription: Subscription, payment?: LastPayment }>('GET', 'api/subscription', { id }),
   devices: (id: string) => call<{ devices: Devices }>('GET', 'api/devices', { id }),

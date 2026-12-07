@@ -4,6 +4,7 @@ import {
   buildImportQueue,
   errorCodeLabel,
   extractLoginStage,
+  formatImportSuccessMessage,
   formatLoginError,
   hasKnownErrorCode,
   loginChoices,
@@ -11,12 +12,15 @@ import {
   needsManualOAuth,
   resolveImportAction,
   resolveLoginMainAction,
+  validateSelectedImportGroups,
 } from '../src/login/helpers.ts'
 
 test('maps login error codes and detects manual OAuth fallback conditions', () => {
   assert.equal(errorCodeLabel('browser_challenge'), '需浏览器验证（Cloudflare）')
   assert.equal(errorCodeLabel('source_proxy_unavailable'), '经代理连不上 OpenAI')
   assert.equal(errorCodeLabel('proxy_unavailable'), '代理不可用')
+  assert.equal(errorCodeLabel('invalid_group'), '分组参数无效')
+  assert.equal(errorCodeLabel('group_unavailable'), '分组不可用')
   assert.equal(errorCodeLabel('mfa_issue_failed'), '发起 2FA 验证失败')
   assert.equal(errorCodeLabel('email_missing'), '缺少邮箱')
   assert.equal(errorCodeLabel('password_missing'), '缺少密码')
@@ -187,4 +191,46 @@ test('reads login stage from error details and maps stage labels', () => {
   assert.equal(loginStageLabel('totp'), '验证 2FA')
   assert.equal(loginStageLabel('save'), '写回 CPR')
   assert.equal(loginStageLabel('custom_step'), 'custom_step')
+})
+
+test('validates selected import groups and formats import success summaries', () => {
+  const groups = [
+    { id: 'grp_prod', plugin: false },
+    { id: 'grp_auto', plugin: true },
+  ]
+  assert.equal(validateSelectedImportGroups([], groups), null)
+  assert.equal(validateSelectedImportGroups(['grp_prod'], groups), null)
+  assert.equal(validateSelectedImportGroups(['grp_gone'], groups), '所选分组已移除，请重新选择')
+  assert.equal(validateSelectedImportGroups(['grp_auto'], groups), '自动分组由插件维护，导入时不可手动选择')
+
+  assert.equal(
+    formatImportSuccessMessage({ action: 'create', accountId: 'acct_1' }),
+    '已建入 CPR (acct_1)',
+  )
+  assert.equal(
+    formatImportSuccessMessage({
+      action: 'create',
+      accountId: 'acct_1',
+      groupCount: 2,
+      autoLoginEnabled: true,
+    }),
+    '已建入 CPR (acct_1) · 已加入 2 个分组 · 已开启自动重登',
+  )
+  assert.equal(
+    formatImportSuccessMessage({
+      action: 'manual',
+      accountId: 'acct_2',
+      autoLoginEnabled: true,
+      groupWarning: '管理接口超时',
+    }),
+    '手动登录成功 (acct_2) · 已开启自动重登（加入分组失败：管理接口超时）',
+  )
+  assert.equal(
+    formatImportSuccessMessage({
+      action: 'update',
+      accountId: 'acct_a',
+      autoLoginEnabled: true,
+    }),
+    '已更新令牌与已保存密码/2FA · 已开启自动重登',
+  )
 })

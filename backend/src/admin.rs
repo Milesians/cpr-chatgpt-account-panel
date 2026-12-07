@@ -12,7 +12,7 @@ use gateway_plugin_sdk::{
     call::middleware::{MiddlewareHeader, http::Version},
     client::{HostClient, HttpBody, HttpFrame, HttpRequest},
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::chatgpt::encode;
@@ -24,8 +24,36 @@ const MAX_PAGES: u32 = 100;
 
 const ACCOUNTS: &str = "/api/admin/accounts";
 const ACCOUNT_DETAIL: &str = "/api/admin/accounts/detail";
+const GROUPS: &str = "/api/admin/account-groups/options";
+const BATCH_UPDATE: &str = "/api/admin/accounts/batch-update";
 const OAUTH_START: &str = "/api/admin/accounts/oauth/start";
 const OAUTH_COMPLETE: &str = "/api/admin/accounts/oauth/complete";
+
+/// CPR 账号分组摘要（用于校验导入时所选分组）
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GroupSummary {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// 账号所属的 CPR 分组引用（来自管理接口）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountGroupRef {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
 
 /// 账号绑定的代理事实（来自 CPR 管理接口）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,18 +62,27 @@ pub struct AccountProxyRecord {
     pub endpoint: Option<String>,
 }
 
+/// 账号在 CPR 管理接口中的代理绑定与分组元数据
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountAdminMeta {
+    pub proxy: AccountProxyRecord,
+    pub groups: Vec<AccountGroupRef>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AccountProxyItem {
+struct AccountListItem {
     id: String,
     #[serde(default)]
     outbound_proxy_id: Option<String>,
     #[serde(default)]
     outbound_proxy_endpoint: Option<String>,
+    #[serde(default)]
+    groups: Vec<AccountGroupRef>,
 }
 
-impl AccountProxyItem {
-    fn into_record(self) -> AccountProxyRecord {
+impl AccountListItem {
+    fn into_meta(self) -> AccountAdminMeta {
         let proxy_id = self
             .outbound_proxy_id
             .map(|s| s.trim().to_owned())
@@ -54,7 +91,27 @@ impl AccountProxyItem {
             .outbound_proxy_endpoint
             .as_deref()
             .and_then(sanitize_endpoint);
-        AccountProxyRecord { proxy_id, endpoint }
+        let mut seen_groups = std::collections::BTreeSet::new();
+        let groups = self
+            .groups
+            .into_iter()
+            .filter_map(|g| {
+                let id = g.id.trim().to_owned();
+                if id.is_empty() || !seen_groups.insert(id.clone()) {
+                    return None;
+                }
+                Some(AccountGroupRef {
+                    id,
+                    name: g.name.trim().to_owned(),
+                    color: g.color.trim().to_owned(),
+                    enabled: g.enabled,
+                })
+            })
+            .collect();
+        AccountAdminMeta {
+            proxy: AccountProxyRecord { proxy_id, endpoint },
+            groups,
+        }
     }
 }
 
@@ -241,30 +298,87 @@ impl<'a> Admin<'a> {
         Ok(detail.account.proxy_id())
     }
 
-    /// 批量读取 OpenAI 账号的代理绑定（`GET /api/admin/accounts?provider=openai`）
+    /// 批量读取 OpenAI 账号的代理绑定与分组元数据（`GET /api/admin/accounts?provider=openai`）
     ///
     /// # Errors
     /// 管理接口失败或账号太多时返回原因
-    pub async fn openai_account_proxies(
-        &self,
-    ) -> Result<HashMap<String, AccountProxyRecord>, String> {
+    pub async fn openai_account_meta(&self) -> Result<HashMap<String, AccountAdminMeta>, String> {
         let mut out = HashMap::new();
         for page in 1..=MAX_PAGES {
             let query = format!("provider=openai&page={page}&pageSize={PAGE_SIZE}");
-            let p: Page<AccountProxyItem> = self.call("GET", ACCOUNTS, &query, None).await?;
+            let p: Page<AccountListItem> = self.call("GET", ACCOUNTS, &query, None).await?;
             let n = p.items.len();
             for item in p.items {
                 let id = item.id.trim().to_owned();
                 if id.is_empty() {
                     continue;
                 }
-                out.insert(id, item.into_record());
+                out.insert(id, item.into_meta());
             }
             if n < PAGE_SIZE as usize || page >= p.page.total_pages {
                 return Ok(out);
             }
         }
         Err("CPR 里的账号太多，读不完".into())
+    }
+
+    /// CPR 里的全部账号分组（`GET /api/admin/account-groups/options`）
+    ///
+    /// # Errors
+    /// 管理接口失败或分组太多时返回原因
+    pub async fn groups(&self) -> Result<Vec<GroupSummary>, String> {
+        let mut out = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let query = format!("page={page}&pageSize={PAGE_SIZE}");
+            let p: Page<GroupSummary> = self.call("GET", GROUPS, &query, None).await?;
+            let n = p.items.len();
+            out.extend(p.items);
+            if n < PAGE_SIZE as usize || page >= p.page.total_pages {
+                return Ok(out);
+            }
+        }
+        Err("CPR 里的分组太多，读不完".into())
+    }
+
+    /// 批量更新账号的代理绑定、启停状态和（或）分组成员（`POST /api/admin/accounts/batch-update`）
+    ///
+    /// # Errors
+    /// 管理接口失败时返回原因
+    pub async fn batch_update_accounts(
+        &self,
+        account_ids: &[String],
+        outbound_proxy_id: Option<&str>,
+        enabled: Option<bool>,
+        group_ids: Option<&[String]>,
+    ) -> Result<(), String> {
+        let mut body = serde_json::Map::new();
+        body.insert("accountIds".to_owned(), json!(account_ids));
+        if let Some(proxy_id) = outbound_proxy_id {
+            body.insert("outboundProxyId".to_owned(), json!(proxy_id));
+        }
+        if let Some(enabled) = enabled {
+            body.insert("enabled".to_owned(), json!(enabled));
+        }
+        if let Some(group_ids) = group_ids {
+            body.insert("groupIds".to_owned(), json!(group_ids));
+        }
+        let _: Value = self
+            .call("POST", BATCH_UPDATE, "", Some(Value::Object(body)))
+            .await?;
+        Ok(())
+    }
+
+    /// 把指定账号设置为 `group_ids`（`POST /api/admin/accounts/batch-update`）
+    ///
+    /// # Errors
+    /// 管理接口失败时返回原因
+    pub async fn set_account_groups(
+        &self,
+        account_id: &str,
+        group_ids: &[String],
+    ) -> Result<(), String> {
+        self.batch_update_accounts(&[account_id.to_owned()], None, None, Some(group_ids))
+            .await
     }
 
     /// 发起新建 OpenAI OAuth 账号流程（不带 `accountId`，`name` 为邮箱）。
@@ -356,46 +470,74 @@ mod tests {
     }
 
     #[test]
-    fn account_proxy_item_parses_and_cleans_fields() {
-        let saved: AccountProxyItem = serde_json::from_value(json!({
+    fn account_list_item_parses_proxy_and_groups() {
+        let saved: AccountListItem = serde_json::from_value(json!({
             "id": "a1",
             "outboundProxyId": " p1 ",
-            "outboundProxyEndpoint": "socks5h://u:p@127.0.0.1:1080"
+            "outboundProxyEndpoint": "socks5h://u:p@127.0.0.1:1080",
+            "groups": [
+                { "id": " grp_1 ", "name": " 主力池 ", "color": " #22C55EFF ", "enabled": true },
+                { "id": "grp_1", "name": "重复项", "color": "#000000", "enabled": false },
+                { "id": "  ", "name": "空ID" },
+                { "id": "grp_2", "name": "备用组", "color": "#3B82F6FF", "enabled": false }
+            ]
         }))
         .unwrap();
         assert_eq!(
-            saved.into_record(),
-            AccountProxyRecord {
-                proxy_id: Some("p1".into()),
-                endpoint: Some("socks5h://127.0.0.1:1080".into()),
+            saved.into_meta(),
+            AccountAdminMeta {
+                proxy: AccountProxyRecord {
+                    proxy_id: Some("p1".into()),
+                    endpoint: Some("socks5h://127.0.0.1:1080".into()),
+                },
+                groups: vec![
+                    AccountGroupRef {
+                        id: "grp_1".into(),
+                        name: "主力池".into(),
+                        color: "#22C55EFF".into(),
+                        enabled: true,
+                    },
+                    AccountGroupRef {
+                        id: "grp_2".into(),
+                        name: "备用组".into(),
+                        color: "#3B82F6FF".into(),
+                        enabled: false,
+                    },
+                ],
             }
         );
 
-        let blank_id: AccountProxyItem = serde_json::from_value(json!({
+        let blank_id: AccountListItem = serde_json::from_value(json!({
             "id": "a2",
             "outboundProxyId": "  ",
             "outboundProxyEndpoint": " http://192.0.2.1:7890 "
         }))
         .unwrap();
         assert_eq!(
-            blank_id.into_record(),
-            AccountProxyRecord {
-                proxy_id: None,
-                endpoint: Some("http://192.0.2.1:7890".into()),
+            blank_id.into_meta(),
+            AccountAdminMeta {
+                proxy: AccountProxyRecord {
+                    proxy_id: None,
+                    endpoint: Some("http://192.0.2.1:7890".into()),
+                },
+                groups: Vec::new(),
             }
         );
 
-        let direct: AccountProxyItem = serde_json::from_value(json!({
+        let direct: AccountListItem = serde_json::from_value(json!({
             "id": "a3",
             "outboundProxyId": null,
             "outboundProxyEndpoint": null
         }))
         .unwrap();
         assert_eq!(
-            direct.into_record(),
-            AccountProxyRecord {
-                proxy_id: None,
-                endpoint: None,
+            direct.into_meta(),
+            AccountAdminMeta {
+                proxy: AccountProxyRecord {
+                    proxy_id: None,
+                    endpoint: None,
+                },
+                groups: Vec::new(),
             }
         );
     }

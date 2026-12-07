@@ -49,6 +49,7 @@ pub const STATE_NAMESPACE: &str = "login";
 const OAUTH_SESSION_TTL_MS: i64 = 15 * 60 * 1000;
 const MAX_BATCH_ACCOUNTS: usize = 200;
 const BATCH_AUTO_LOGIN_CONCURRENCY: usize = 8;
+const MAX_IMPORT_GROUPS: usize = 50;
 
 /// 登录模块的进程内状态
 pub struct Login {
@@ -96,6 +97,8 @@ struct PendingOAuth {
     redirect_url: String,
     email: String,
     kind: String,
+    group_ids: Vec<String>,
+    auto_login_enabled: bool,
     expires_at_ms: i64,
 }
 
@@ -312,7 +315,11 @@ pub fn routes() -> Vec<ManagementRoute> {
 ///
 /// # Errors
 /// 请求无效或处理失败时返回错误
-pub async fn handle(login: &Login, call: &TypedCall<ManagementRequest>) -> Result<Value, ApiError> {
+pub async fn handle(
+    login: &Login,
+    forbidden_groups: &BTreeSet<String>,
+    call: &TypedCall<ManagementRequest>,
+) -> Result<Value, ApiError> {
     let host = &call.host;
     let req = &call.request;
     let query = api::parse_query(&req.query);
@@ -338,7 +345,7 @@ pub async fn handle(login: &Login, call: &TypedCall<ManagementRequest>) -> Resul
         }
         ("POST", "api/login/oauth/start") => {
             let body: OAuthStartRequest = api::decode(call)?;
-            handle_oauth_start(login, host, body).await
+            handle_oauth_start(login, host, forbidden_groups, body).await
         }
         ("POST", "api/login/oauth/complete") => {
             let body: OAuthCompleteRequest = api::decode(call)?;
@@ -350,7 +357,7 @@ pub async fn handle(login: &Login, call: &TypedCall<ManagementRequest>) -> Resul
         }
         ("POST", "api/login/import") => {
             let body: ImportRequest = api::decode(call)?;
-            handle_import(login, host, body).await
+            handle_import(login, host, forbidden_groups, body).await
         }
         _ => Err(ApiError::new(404, "not_found", "没有这个接口")),
     }
@@ -659,6 +666,7 @@ struct RunLoginRequest {
     password: String,
     totp: String,
     save_credentials: bool,
+    auto_login_enabled: Option<bool>,
     workspace_id: String,
     organization_id: String,
 }
@@ -806,6 +814,13 @@ async fn handle_run_login(
             let now = now_ms();
             rec.last_login_at_ms = Some(now);
             rec.last_error = None;
+            if let Some(enabled) = req.auto_login_enabled {
+                if enabled && !rec.auto_login_enabled {
+                    rec.auto_login_signal = None;
+                    rec.auto_login_trigger_key = None;
+                }
+                rec.auto_login_enabled = enabled;
+            }
             if !out.tokens.identity.plan_type.is_empty() {
                 rec.kind = account_kind(Some(&out.tokens.identity.plan_type)).to_owned();
             }
@@ -841,11 +856,14 @@ struct OAuthStartRequest {
     email: String,
     kind: String,
     proxy_id: Option<String>,
+    group_ids: Vec<String>,
+    auto_login_enabled: bool,
 }
 
 async fn handle_oauth_start(
     login: &Login,
     host: &HostClient,
+    forbidden_groups: &BTreeSet<String>,
     req: OAuthStartRequest,
 ) -> Result<Value, ApiError> {
     let now = now_ms();
@@ -890,6 +908,8 @@ async fn handle_oauth_start(
                 redirect_url: login.redirect_url.clone(),
                 email,
                 kind,
+                group_ids: Vec::new(),
+                auto_login_enabled: false,
                 expires_at_ms,
             },
             now,
@@ -912,6 +932,7 @@ async fn handle_oauth_start(
     let admin = Admin::new(host);
     // 浏览器负责登录，CPR 按所选出口换码。
     let proxy_id = import_proxy(host, req.proxy_id.as_deref()).await?;
+    let group_ids = validate_import_groups(&admin, &req.group_ids, forbidden_groups).await?;
     let start = admin
         .oauth_start(&email, proxy_id.as_deref())
         .await
@@ -935,6 +956,8 @@ async fn handle_oauth_start(
             redirect_url: redirect_url.clone(),
             email,
             kind,
+            group_ids,
+            auto_login_enabled: req.auto_login_enabled,
             expires_at_ms,
         },
         now,
@@ -954,6 +977,9 @@ struct OAuthCompleteRequest {
     email: String,
     kind: String,
     callback_url: String,
+    password: String,
+    totp: String,
+    auto_login_enabled: Option<bool>,
 }
 
 async fn handle_oauth_complete(
@@ -1046,7 +1072,19 @@ async fn handle_oauth_complete(
             "导入会话缺少 CPR OAuth flowId，请重新生成授权链接",
         ));
     };
-    let completed = Admin::new(host)
+    let submitted_totp = if req.totp.trim().is_empty() {
+        None
+    } else {
+        Some(validate_totp_secret(&req.totp).map_err(|code| {
+            ApiError::new(
+                400,
+                code,
+                "2FA 密钥格式无效（需为 Base32 密钥或 6位/30秒/SHA1 的 otpauth://totp/ 链接）",
+            )
+        })?)
+    };
+    let admin = Admin::new(host);
+    let completed = admin
         .oauth_complete(flow_id, &callback_url)
         .await
         .map_err(|msg| ApiError::new(502, "admin_error", msg))?;
@@ -1064,14 +1102,24 @@ async fn handle_oauth_complete(
         pending.kind.clone()
     };
 
+    let saved_password = if !req.password.is_empty() {
+        Some(req.password)
+    } else {
+        staged_rec.password.filter(|s| !s.is_empty())
+    };
+    let saved_totp = submitted_totp.or_else(|| staged_rec.totp.filter(|s| !s.trim().is_empty()));
+    let want_auto_login = req.auto_login_enabled.unwrap_or(pending.auto_login_enabled);
+    let auto_login_enabled = want_auto_login && saved_password.is_some();
+
     let new_rec = StoredLoginRecord {
         email: pending.email.clone(),
         kind: actual_kind.clone(),
-        password: staged_rec.password.filter(|s| !s.is_empty()),
-        totp: staged_rec.totp.filter(|s| !s.trim().is_empty()),
+        password: saved_password,
+        totp: saved_totp,
         identity,
         last_login_at_ms: Some(now),
         last_error: None,
+        auto_login_enabled,
         ..StoredLoginRecord::default()
     };
     save_record(host, &completed.account_id, &new_rec).await?;
@@ -1079,13 +1127,23 @@ async fn handle_oauth_complete(
         let _ = host::state_delete(host, STATE_NAMESPACE, &staged_key, ver).await?;
     }
     let _ = login.take_pending_oauth(&session_key, now);
+    let (assigned_groups, group_warning) =
+        apply_import_groups(host, &admin, &completed.account_id, &pending.group_ids).await;
 
-    Ok(json!({
+    let mut res = json!({
         "ok": true,
         "accountId": completed.account_id,
         "email": pending.email,
         "kind": actual_kind,
-    }))
+        "hasPassword": new_rec.password.is_some(),
+        "hasTotp": new_rec.totp.is_some(),
+        "autoLoginEnabled": new_rec.auto_login_enabled,
+        "groupIds": assigned_groups,
+    });
+    if let Some(warning) = group_warning {
+        res["groupWarning"] = Value::String(warning);
+    }
+    Ok(res)
 }
 
 #[derive(Deserialize, Default)]
@@ -1133,6 +1191,8 @@ struct ImportRequest {
     totp: String,
     kind: String,
     proxy_id: Option<String>,
+    group_ids: Vec<String>,
+    auto_login_enabled: bool,
     workspace_id: String,
     organization_id: String,
     replace_existing: bool,
@@ -1142,6 +1202,7 @@ struct ImportRequest {
 async fn handle_import(
     login: &Login,
     host: &HostClient,
+    forbidden_groups: &BTreeSet<String>,
     req: ImportRequest,
 ) -> Result<Value, ApiError> {
     let email = req.email.trim().to_ascii_lowercase();
@@ -1181,6 +1242,7 @@ async fn handle_import(
                 password: req.password,
                 totp: req.totp,
                 save_credentials: true,
+                auto_login_enabled: req.auto_login_enabled.then_some(true),
                 workspace_id: req.workspace_id,
                 organization_id: req.organization_id,
             },
@@ -1201,6 +1263,15 @@ async fn handle_import(
         return Err(ApiError::new(400, "password_missing", "缺少登录密码"));
     };
 
+    let should_save = req.save_credentials || req.password.is_empty() || staged_version.is_some();
+    if req.auto_login_enabled && !should_save {
+        return Err(ApiError::new(
+            400,
+            "password_missing",
+            "开启自动重登需要同时保存登录密码",
+        ));
+    }
+
     let totp_secret = if !req.totp.trim().is_empty() {
         validate_totp_secret(&req.totp).map_err(|code| {
             ApiError::new(
@@ -1220,6 +1291,7 @@ async fn handle_import(
 
     let admin = Admin::new(host);
     let outbound_proxy_id = import_proxy(host, req.proxy_id.as_deref()).await?;
+    let group_ids = validate_import_groups(&admin, &req.group_ids, forbidden_groups).await?;
 
     // 登录和 CPR 换码使用同一个显式出口。
     let oauth_start = admin
@@ -1282,7 +1354,6 @@ async fn handle_import(
         kind.clone()
     };
 
-    let should_save = req.save_credentials || req.password.is_empty() || staged_version.is_some();
     let new_rec = StoredLoginRecord {
         email: email.clone(),
         kind: actual_kind.clone(),
@@ -1295,6 +1366,7 @@ async fn handle_import(
         identity: out.identity,
         last_login_at_ms: Some(now),
         last_error: None,
+        auto_login_enabled: req.auto_login_enabled,
         ..StoredLoginRecord::default()
     };
 
@@ -1302,6 +1374,8 @@ async fn handle_import(
     if let Some(ver) = staged_version {
         let _ = host::state_delete(host, STATE_NAMESPACE, &staged_key, ver).await?;
     }
+    let (assigned_groups, group_warning) =
+        apply_import_groups(host, &admin, &completed.account_id, &group_ids).await;
 
     host::log(
         host,
@@ -1310,11 +1384,13 @@ async fn handle_import(
         json!({
             "account_id": completed.account_id,
             "kind": actual_kind,
+            "auto_login_enabled": new_rec.auto_login_enabled,
+            "group_count": assigned_groups.len(),
         }),
     )
     .await;
 
-    Ok(json!({
+    let mut res = json!({
         "ok": true,
         "accountId": completed.account_id,
         "email": email,
@@ -1322,7 +1398,13 @@ async fn handle_import(
         "planType": plan_type,
         "hasPassword": new_rec.password.is_some(),
         "hasTotp": new_rec.totp.is_some(),
-    }))
+        "autoLoginEnabled": new_rec.auto_login_enabled,
+        "groupIds": assigned_groups,
+    });
+    if let Some(warning) = group_warning {
+        res["groupWarning"] = Value::String(warning);
+    }
+    Ok(res)
 }
 
 async fn verify_imported_account(
@@ -1385,6 +1467,95 @@ async fn import_proxy(
         ));
     }
     Ok(Some(proxy_id.to_owned()))
+}
+
+fn normalize_group_ids(raw: &[String]) -> Result<Vec<String>, ApiError> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 128
+            || trimmed
+                .bytes()
+                .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+        {
+            return Err(ApiError::new(400, "invalid_group", "分组 ID 格式无效"));
+        }
+        if seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+            if out.len() > MAX_IMPORT_GROUPS {
+                return Err(ApiError::new(
+                    400,
+                    "invalid_group",
+                    "最多只能同时加入 50 个分组",
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn validate_import_groups(
+    admin: &Admin<'_>,
+    raw: &[String],
+    forbidden_groups: &BTreeSet<String>,
+) -> Result<Vec<String>, ApiError> {
+    let group_ids = normalize_group_ids(raw)?;
+    if group_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    if group_ids.iter().any(|id| forbidden_groups.contains(id)) {
+        return Err(ApiError::new(
+            409,
+            "group_unavailable",
+            "不能手动将导入账号加入插件自动维护的分组",
+        ));
+    }
+    let existing = admin
+        .groups()
+        .await
+        .map_err(|msg| ApiError::new(502, "admin_error", msg))?;
+    if group_ids
+        .iter()
+        .any(|id| !existing.iter().any(|group| group.id == *id))
+    {
+        return Err(ApiError::new(
+            409,
+            "group_unavailable",
+            "CPR 里没有所选分组，可能刚被删除，请刷新后重选",
+        ));
+    }
+    Ok(group_ids)
+}
+
+async fn apply_import_groups(
+    host: &HostClient,
+    admin: &Admin<'_>,
+    account_id: &str,
+    group_ids: &[String],
+) -> (Vec<String>, Option<String>) {
+    if group_ids.is_empty() {
+        return (Vec::new(), None);
+    }
+    match admin.set_account_groups(account_id, group_ids).await {
+        Ok(()) => (group_ids.to_vec(), None),
+        Err(reason) => {
+            host::log(
+                host,
+                "import_groups_failed",
+                LogLevel::Warn,
+                json!({
+                    "account_id": account_id,
+                    "reason": reason,
+                }),
+            )
+            .await;
+            (Vec::new(), Some(reason))
+        }
+    }
 }
 
 /// 已有账号重登的出口
@@ -1980,5 +2151,28 @@ mod tests {
             handle_progress(&login, &HashMap::from([("id".into(), "acct_1".into())])),
             json!({ "progress": Value::Null })
         );
+    }
+
+    #[test]
+    fn normalize_group_ids_trims_dedups_and_rejects_invalid() {
+        assert_eq!(
+            normalize_group_ids(&[
+                "  ".into(),
+                " grp_a ".into(),
+                "grp-b_1".into(),
+                "grp_a".into(),
+            ])
+            .unwrap(),
+            vec!["grp_a", "grp-b_1"]
+        );
+
+        let err = normalize_group_ids(&["grp/bad".into()]).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code, "invalid_group");
+
+        let too_many: Vec<String> = (0..=MAX_IMPORT_GROUPS).map(|i| format!("g_{i}")).collect();
+        let err = normalize_group_ids(&too_many).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code, "invalid_group");
     }
 }

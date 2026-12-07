@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { AccountDetail, Counts, Method, Models, Run, Schedule, Summary } from '../api'
 import { ZButton, ZDialog, ZEmpty, ZInputNumber, ZSegmented, ZSelect, ZSwitch, ZTag } from '@codex-proxy/ui'
-import { computed, onMounted, ref, shallowRef } from 'vue'
+import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 import { api, methodLabel, methods, scheduledMethods } from '../api'
 import { ago, dateTime, levelLabel, levelTag, rate, span, statusLabel } from '../format'
 import { defaultModels } from '../probe-models'
@@ -10,7 +10,15 @@ import ProbeDialog from './ProbeDialog.vue'
 import RunView from './RunView.vue'
 import TrendChart from './TrendChart.vue'
 
-const props = defineProps<{ accountId: string, models: Models | null, initialRun?: string }>()
+const props = defineProps<{
+  accountId: string
+  models: Models | null
+  initialRun?: string
+  canRelogin?: boolean
+  showAccessShortcut?: boolean
+  refreshSeq?: number
+}>()
+const emit = defineEmits<{ relogin: [], openAccess: [] }>()
 
 const detail = shallowRef<AccountDetail | null>(null)
 const error = ref('')
@@ -106,6 +114,10 @@ onMounted(async () => {
   if (props.initialRun)
     await showRun(props.initialRun)
 })
+watch(() => props.refreshSeq, (seq) => {
+  if (seq)
+    void load()
+})
 </script>
 
 <template>
@@ -123,6 +135,14 @@ onMounted(async () => {
           {{ detail.account.blocked.confirmed_ms ? `${dateTime(detail.account.blocked.confirmed_ms)} 已确认并发送 TG 通知；原因解除后自动恢复并再通知一次。` : '持续 30 分钟会确认并发送 TG 通知。' }}
           这不是降智判定，下面的当前判定保持不变。
         </span>
+        <div v-if="canRelogin || showAccessShortcut" class="mt-2 flex flex-wrap items-center gap-2">
+          <ZButton v-if="canRelogin" type="primary" size="small" @click="emit('relogin')">
+            免输重登
+          </ZButton>
+          <ZButton v-if="showAccessShortcut" size="small" @click="emit('openAccess')">
+            去登录与设备
+          </ZButton>
+        </div>
       </section>
       <section class="probe-verdict-panel" :data-state="health?.level ?? 'empty'" aria-live="polite">
         <div class="verdict-main">

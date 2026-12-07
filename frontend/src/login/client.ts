@@ -41,6 +41,11 @@ export interface OAuthCompleteResponse {
   account?: AccountLoginStatus
   email?: string
   kind?: string
+  hasPassword?: boolean
+  hasTotp?: boolean
+  autoLoginEnabled?: boolean
+  groupIds?: string[]
+  groupWarning?: string
 }
 
 /** 导入时可选的 CPR 代理（宿主 host.proxies.list，不含地址和认证） */
@@ -58,6 +63,9 @@ export interface ImportAccountResponse {
   planType?: string
   hasPassword?: boolean
   hasTotp?: boolean
+  autoLoginEnabled?: boolean
+  groupIds?: string[]
+  groupWarning?: string
   account?: AccountLoginStatus
 }
 
@@ -123,6 +131,8 @@ export const loginApi = {
     email?: string
     kind?: string
     proxyId?: string
+    groupIds?: string[]
+    autoLoginEnabled?: boolean
   }) =>
     call<OAuthStartResponse>('POST', 'api/login/oauth/start', undefined, data),
 
@@ -131,6 +141,9 @@ export const loginApi = {
     email?: string
     kind?: string
     callbackUrl: string
+    password?: string
+    totp?: string
+    autoLoginEnabled?: boolean
   }) =>
     call<OAuthCompleteResponse>('POST', 'api/login/oauth/complete', undefined, data),
 
@@ -143,6 +156,8 @@ export const loginApi = {
     totp?: string
     kind: string
     proxyId?: string
+    groupIds?: string[]
+    autoLoginEnabled?: boolean
     workspaceId?: string
     organizationId?: string
     replaceExisting?: boolean

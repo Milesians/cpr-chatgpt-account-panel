@@ -1,4 +1,4 @@
-import type { Account, AccountProxy, LastPayment, Share, UsageSummary } from './api'
+import type { Account, AccountGroup, AccountProxy, LastPayment, Share, UsageSummary } from './api'
 
 /** 一律按北京时间显示，和 CPR 其它插件一致 */
 const TZ = 'Asia/Shanghai'
@@ -465,4 +465,32 @@ export function proxySearchText(proxy: AccountProxy | null | undefined): string 
   return [display.label, display.sublabel, proxy.id?.trim(), proxy.endpoint?.trim()]
     .filter(Boolean)
     .join(' ')
+}
+
+/** 仅允许安全十六进制分组色值（#RGB / #RRGGBB / #RRGGBBAA） */
+export function normalizeGroupColor(color: string | null | undefined): string | null {
+  const trimmed = color?.trim() ?? ''
+  if (!/^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(trimmed))
+    return null
+  return trimmed
+}
+
+/** 列表关键词搜索使用的分组拼接文本 */
+export function groupSearchText(groups: AccountGroup[] | null | undefined): string {
+  if (!groups?.length)
+    return ''
+  return groups
+    .map(g => g.name.trim())
+    .filter(Boolean)
+    .join(' ')
+}
+
+/** 生成列表顶部「所属分组」筛选下拉选项 */
+export function groupFilterOption(group: AccountGroup): { value: string, label: string } {
+  const id = group.id.trim()
+  const name = group.name.trim() || id
+  return {
+    value: `group:${id}`,
+    label: group.enabled ? name : `${name}（已停用）`,
+  }
 }

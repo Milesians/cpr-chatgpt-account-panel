@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { LastPayment, Subscription, Transaction } from '../api'
 import { ZButton, ZEmpty, ZTag } from '@codex-proxy/ui'
-import { Check, Copy, CreditCard, ExternalLink, RefreshCw } from '@lucide/vue'
+import { Check, Copy, CreditCard, ExternalLink, KeyRound, RefreshCw } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 import { api, canOpenExternal, openExternal } from '../api'
 import { copyText } from '../clipboard'
@@ -18,8 +18,19 @@ import {
   subscriptionStatusLabel,
 } from '../format'
 
-const props = defineProps<{ accountId: string, payment: LastPayment | null, blocked: string | null, active?: boolean }>()
-const emit = defineEmits<{ payment: [payment: LastPayment | null] }>()
+const props = defineProps<{
+  accountId: string
+  payment: LastPayment | null
+  blocked: string | null
+  active?: boolean
+  canRelogin?: boolean
+  canOpenAccess?: boolean
+}>()
+const emit = defineEmits<{
+  payment: [payment: LastPayment | null]
+  relogin: []
+  openAccess: []
+}>()
 
 const subscription = ref<Subscription | null>(null)
 const subError = ref('')
@@ -162,9 +173,17 @@ async function copy(url: string, id: string) {
       </div>
     </div>
 
-    <p v-if="blocked" class="banner banner-warn">
-      {{ blocked }}
-    </p>
+    <div v-if="blocked" class="banner banner-warn flex flex-wrap items-center justify-between gap-2" role="status">
+      <span>{{ blocked }}</span>
+      <div v-if="canRelogin || canOpenAccess" class="inline-flex flex-wrap items-center gap-2">
+        <ZButton v-if="canRelogin" type="primary" size="small" @click="emit('relogin')">
+          <KeyRound :size="13" aria-hidden="true" /> 免输重登
+        </ZButton>
+        <ZButton v-if="canOpenAccess" size="small" @click="emit('openAccess')">
+          去重新登录
+        </ZButton>
+      </div>
+    </div>
     <p v-if="subError" class="banner banner-error" role="alert">
       订阅：{{ subError }}
     </p>

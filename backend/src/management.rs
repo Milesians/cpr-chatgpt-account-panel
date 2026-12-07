@@ -1,6 +1,6 @@
 //! 管理页面与接口（只有 CPR 的管理员能打开，页面在 CPR 的隔离 iframe 里）
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use futures::{StreamExt, stream};
 use gateway_plugin_sdk::{
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::App;
-use crate::admin::{AccountProxyRecord, Admin};
+use crate::admin::{AccountGroupRef, AccountProxyRecord, Admin};
 use crate::api::{self, ApiError, Reply, parse_query, required};
 use crate::billing::{self, LastPayment};
 use crate::chatgpt::{self, Problem, Session};
@@ -31,10 +31,13 @@ use crate::usage::{self, Summary};
 
 /// 列表同时读几个账号的宿主事实
 const LIST_CONCURRENCY: usize = 16;
+const MAX_BATCH_ACCOUNTS: usize = 200;
+const MAX_BATCH_GROUPS: usize = 50;
 
 pub fn registration() -> ManagementRegistration {
     let mut routes = vec![
         api::route("GET", "api/accounts"),
+        api::route("POST", "api/accounts/batch-update"),
         api::route("GET", "api/usage"),
         api::route("GET", "api/subscription"),
         api::route("GET", "api/billing"),
@@ -78,7 +81,7 @@ async fn route(app: &App, call: &TypedCall<ManagementRequest>) -> Result<Value, 
         return Err(ApiError::invalid("请求正文太大"));
     }
     if call.request.path.starts_with(login::PREFIX) {
-        return login::handle(&app.login, call).await;
+        return login::handle(&app.login, &app.probe.plugin_group_ids(), call).await;
     }
     let host = &call.host;
     let query = parse_query(&call.request.query);
@@ -89,6 +92,9 @@ async fn route(app: &App, call: &TypedCall<ManagementRequest>) -> Result<Value, 
                 query.get("include_quota").is_none_or(|v| v != "false"),
             )
             .await
+        }
+        ("POST", "api/accounts/batch-update") => {
+            batch_update_accounts(host, &app.probe.plugin_group_ids(), api::decode(call)?).await
         }
         ("GET", "api/usage") => {
             let days = query
@@ -273,26 +279,305 @@ struct Row {
     payment: Option<LastPayment>,
     /// 当前绑定的代理；管理接口不可用时为 None
     proxy: Option<AccountProxy>,
+    /// 账号所属的 CPR 分组；管理接口不可用时为 None
+    groups: Option<Vec<AccountGroupRef>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BatchUpdateAccountsRequest {
+    account_ids: Vec<String>,
+    #[serde(default)]
+    outbound_proxy_id: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    add_group_ids: Vec<String>,
+    #[serde(default)]
+    remove_group_ids: Vec<String>,
+}
+
+fn normalize_batch_account_ids(raw: &[String]) -> Result<Vec<String>, ApiError> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+            return Err(ApiError::invalid("账号 ID 格式无效"));
+        }
+        if seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+            if out.len() > MAX_BATCH_ACCOUNTS {
+                return Err(ApiError::invalid("每次最多同时调整 200 个账号"));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(ApiError::invalid("请至少选择一个账号"));
+    }
+    Ok(out)
+}
+
+fn normalize_batch_group_ids(raw: &[String]) -> Result<Vec<String>, ApiError> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 128
+            || trimmed
+                .bytes()
+                .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+        {
+            return Err(ApiError::new(400, "invalid_group", "分组 ID 格式无效"));
+        }
+        if seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+            if out.len() > MAX_BATCH_GROUPS {
+                return Err(ApiError::new(
+                    400,
+                    "invalid_group",
+                    "单次最多选择 50 个分组",
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn validate_batch_proxy(
+    host: &HostClient,
+    raw: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(Some(String::new()));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed != raw
+        || trimmed.len() > 128
+        || trimmed
+            .bytes()
+            .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    {
+        return Err(ApiError::invalid("代理 ID 格式无效"));
+    }
+    let proxies = host::proxies(host).await?;
+    let Some(proxy) = proxies.iter().find(|p| p.id == trimmed) else {
+        return Err(ApiError::new(
+            400,
+            "proxy_not_found",
+            "CPR 里没有所选代理，可能刚被删除，请刷新后重选",
+        ));
+    };
+    if !proxy.enabled {
+        return Err(ApiError::new(
+            409,
+            "proxy_disabled",
+            "所选代理在 CPR 里已停用，请先启用或改选其他代理",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+async fn batch_update_accounts(
+    host: &HostClient,
+    plugin_group_ids: &BTreeSet<String>,
+    req: BatchUpdateAccountsRequest,
+) -> Result<Value, ApiError> {
+    let account_ids = normalize_batch_account_ids(&req.account_ids)?;
+    let add_group_ids = normalize_batch_group_ids(&req.add_group_ids)?;
+    let remove_group_ids = normalize_batch_group_ids(&req.remove_group_ids)?;
+
+    let remove_set: BTreeSet<&str> = remove_group_ids.iter().map(String::as_str).collect();
+    if add_group_ids
+        .iter()
+        .any(|id| remove_set.contains(id.as_str()))
+    {
+        return Err(ApiError::invalid("同一个分组不能同时加入和移出"));
+    }
+
+    let has_group_changes = !add_group_ids.is_empty() || !remove_group_ids.is_empty();
+    let has_proxy_or_enabled = req.outbound_proxy_id.is_some() || req.enabled.is_some();
+    if !has_proxy_or_enabled && !has_group_changes {
+        return Err(ApiError::invalid("请至少选择一项要修改的内容"));
+    }
+
+    let all_accounts = host::openai_accounts(host).await?;
+    for id in &account_ids {
+        let Some(acct) = all_accounts.iter().find(|a| &a.account_id == id) else {
+            return Err(ApiError::new(
+                404,
+                "not_found",
+                format!("账号 {id} 不存在，请刷新列表"),
+            ));
+        };
+        if !chatgpt::supported(acct) {
+            return Err(ApiError::invalid("所选账号不支持此批量操作，请刷新列表"));
+        }
+    }
+
+    let outbound_proxy_id = validate_batch_proxy(host, req.outbound_proxy_id.as_deref()).await?;
+    let proxy_changed = outbound_proxy_id.is_some();
+    let admin = Admin::new(host);
+
+    let (updated, groups_changed) = if has_group_changes {
+        if add_group_ids
+            .iter()
+            .chain(&remove_group_ids)
+            .any(|id| plugin_group_ids.contains(id))
+        {
+            return Err(ApiError::new(
+                400,
+                "plugin_group_forbidden",
+                "自动分组由插件维护，不能手动批量调整",
+            ));
+        }
+
+        let existing_groups = admin
+            .groups()
+            .await
+            .map_err(|msg| ApiError::new(502, "admin_failed", msg))?;
+        if add_group_ids
+            .iter()
+            .chain(&remove_group_ids)
+            .any(|id| !existing_groups.iter().any(|g| &g.id == id))
+        {
+            return Err(ApiError::new(
+                400,
+                "group_not_found",
+                "CPR 里没有所选分组，可能刚被删除，请刷新后重试",
+            ));
+        }
+
+        let meta = admin
+            .openai_account_meta()
+            .await
+            .map_err(|msg| ApiError::new(502, "admin_failed", msg))?;
+
+        let mut buckets: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
+        let mut unchanged_ids = Vec::new();
+        let mut groups_changed = 0_usize;
+
+        for id in &account_ids {
+            let acct_meta = meta.get(id).ok_or_else(|| {
+                ApiError::new(404, "not_found", format!("账号 {id} 不存在，请刷新列表"))
+            })?;
+            let before_set: BTreeSet<&str> =
+                acct_meta.groups.iter().map(|g| g.id.as_str()).collect();
+            let mut next_set: BTreeSet<String> = before_set
+                .iter()
+                .copied()
+                .filter(|gid| !remove_set.contains(gid))
+                .map(str::to_owned)
+                .collect();
+            for gid in &add_group_ids {
+                next_set.insert(gid.clone());
+            }
+            let changed = next_set.len() != before_set.len()
+                || !next_set.iter().all(|gid| before_set.contains(gid.as_str()));
+            if changed {
+                groups_changed += 1;
+                let key: Vec<String> = next_set.into_iter().collect();
+                buckets.entry(key).or_default().push(id.clone());
+            } else {
+                unchanged_ids.push(id.clone());
+            }
+        }
+
+        if !unchanged_ids.is_empty() && has_proxy_or_enabled {
+            admin
+                .batch_update_accounts(
+                    &unchanged_ids,
+                    outbound_proxy_id.as_deref(),
+                    req.enabled,
+                    None,
+                )
+                .await
+                .map_err(|msg| ApiError::new(502, "admin_failed", msg))?;
+        }
+        for (target_groups, bucket_ids) in &buckets {
+            admin
+                .batch_update_accounts(
+                    bucket_ids,
+                    outbound_proxy_id.as_deref(),
+                    req.enabled,
+                    Some(target_groups),
+                )
+                .await
+                .map_err(|msg| ApiError::new(502, "admin_failed", msg))?;
+        }
+
+        let updated = if has_proxy_or_enabled {
+            account_ids.len()
+        } else {
+            groups_changed
+        };
+        (updated, groups_changed)
+    } else {
+        admin
+            .batch_update_accounts(
+                &account_ids,
+                outbound_proxy_id.as_deref(),
+                req.enabled,
+                None,
+            )
+            .await
+            .map_err(|msg| ApiError::new(502, "admin_failed", msg))?;
+        (account_ids.len(), 0)
+    };
+
+    host::log(
+        host,
+        "accounts_batch_updated",
+        LogLevel::Info,
+        json!({
+            "updated": updated,
+            "proxy_changed": proxy_changed,
+            "enabled": req.enabled,
+            "groups_changed": groups_changed,
+        }),
+    )
+    .await;
+
+    let mut res = json!({
+        "ok": true,
+        "updated": updated,
+        "proxyChanged": proxy_changed,
+        "groupsChanged": groups_changed,
+    });
+    if let Some(enabled) = req.enabled {
+        res["enabled"] = json!(enabled);
+    }
+    Ok(res)
 }
 
 async fn accounts(host: &HostClient, include_quota: bool) -> Result<Value, ApiError> {
     let now = now_ms();
     let admin = Admin::new(host);
-    let (accounts_res, bindings_res, proxies_res) = futures::join!(
+    let (accounts_res, meta_res, proxies_res) = futures::join!(
         host::openai_accounts(host),
-        admin.openai_account_proxies(),
+        admin.openai_account_meta(),
         host::proxies(host),
     );
     let list: Vec<AuthRuntimeAccount> = accounts_res?
         .into_iter()
         .filter(chatgpt::supported)
         .collect();
-    let bindings = match bindings_res {
+    let meta = match meta_res {
         Ok(map) => Some(map),
         Err(reason) => {
             host::log(
                 host,
-                "account_proxies_unread",
+                "account_meta_unread",
                 LogLevel::Warn,
                 json!({ "reason": reason }),
             )
@@ -307,10 +592,9 @@ async fn accounts(host: &HostClient, include_quota: bool) -> Result<Value, ApiEr
 
     let rows: Vec<Row> = stream::iter(list)
         .map(|a| {
-            let proxy = bindings
-                .as_ref()
-                .and_then(|map| map.get(&a.account_id))
-                .map(|rec| resolve_account_proxy(rec, proxy_map.as_ref()));
+            let entry = meta.as_ref().and_then(|map| map.get(&a.account_id));
+            let proxy = entry.map(|m| resolve_account_proxy(&m.proxy, proxy_map.as_ref()));
+            let groups = entry.map(|m| m.groups.clone());
             async move {
                 let (quota, usage, payment) = futures::join!(
                     async {
@@ -345,6 +629,7 @@ async fn accounts(host: &HostClient, include_quota: bool) -> Result<Value, ApiEr
                     usage: usage.ok().flatten(),
                     payment: payment.ok().flatten(),
                     proxy,
+                    groups,
                     id: a.account_id,
                     name: a.name,
                     email: a.email,

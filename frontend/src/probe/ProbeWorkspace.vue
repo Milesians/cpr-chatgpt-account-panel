@@ -56,6 +56,8 @@ const batchProbeAccounts = shallowRef<OverviewAccount[]>([])
 const batchProbeOpen = ref(false)
 const batchConfigIds = ref<string[]>([])
 const batchConfigOpen = ref(false)
+const batchConfigSingle = ref(false)
+const detailRefreshSeq = ref(0)
 const reloginDialogTargets = shallowRef<ReloginTarget[]>([])
 const reloginSkipped = ref(0)
 const reloginOpen = ref(false)
@@ -71,6 +73,10 @@ const canQuery = computed(() => panel.value?.some(a => !a.blocker) ?? false)
 const reloginTargets = computed(() =>
   (panel.value ?? []).filter(a => a.enabled && needsCredentialRelogin(a) && savedPasswords.value.has(a.id)),
 )
+const currentCanRelogin = computed(() => {
+  const a = view.value.name === 'account' ? panelById.value.get(view.value.id) : undefined
+  return Boolean(a?.enabled && savedPasswords.value.has(a.id))
+})
 const accountNavIds = computed(() =>
   visibleAccountIds.value.length
     ? visibleAccountIds.value
@@ -173,6 +179,7 @@ function onReloginSucceeded(payload: { accountId: string, expiresAtMs: number })
     access_token_expires_at_ms: payload.expiresAtMs,
     blocker: null,
   })
+  detailRefreshSeq.value++
 }
 
 function onReloginDone(summary: { total: number, succeeded: number, failed: number, stopped: boolean, firstError?: string }) {
@@ -180,6 +187,7 @@ function onReloginDone(summary: { total: number, succeeded: number, failed: numb
   const detail = summary.failed && summary.firstError ? `：${summary.firstError}` : ''
   noticeTone.value = summary.failed > 0 ? 'error' : 'ok'
   notice.value = `免输重登${summary.stopped ? '已停止' : '完成'}：成功 ${summary.succeeded} 个，失败 ${summary.failed} 个${skipped}${detail}`
+  detailRefreshSeq.value++
   refresh()
 }
 
@@ -252,6 +260,7 @@ async function runBatch(kind: Batch, ids?: string[]) {
 let listScroll = 0
 const app = () => document.querySelector<HTMLElement>('#app')
 function leaveList(next: View) {
+  notice.value = ''
   if (view.value.name === 'list')
     listScroll = app()?.scrollTop ?? 0
   view.value = next
@@ -263,6 +272,7 @@ function openAccount(id: string, tab: DetailTab = 'probe', run?: string) {
 function switchAccount(id: string) {
   if (view.value.name !== 'account')
     return
+  notice.value = ''
   view.value = { name: 'account', id, tab: view.value.tab }
   nextTick(() => app()?.scrollTo({ top: 0 }))
 }
@@ -283,9 +293,10 @@ function batchProbe(accounts: OverviewAccount[]) {
   batchProbeAccounts.value = accounts
   batchProbeOpen.value = true
 }
-function batchConfig(ids: string[]) {
+function batchConfig(ids: string[], single = false) {
   if (loginInfo.value === null)
     void loadLogin()
+  batchConfigSingle.value = single
   batchConfigIds.value = ids
   batchConfigOpen.value = true
 }
@@ -293,7 +304,8 @@ function batchConfigDone(result: BatchSettingsResult) {
   const onlyFailedAutoLogin = Boolean(
     result.autoLogin?.enabled
     && result.autoLogin.updated === 0
-    && !result.probe,
+    && !result.probe
+    && !result.account,
   )
   noticeTone.value = onlyFailedAutoLogin ? 'error' : 'ok'
   notice.value = formatBatchSettingsNotice(result)
@@ -301,12 +313,24 @@ function batchConfigDone(result: BatchSettingsResult) {
     void load()
   if (result.autoLogin)
     void loadLogin()
+  if (result.account) {
+    void loadPanel()
+    void load()
+    void loadLogin()
+  }
+  detailRefreshSeq.value++
 }
 function batchConfigPartialSaved(result: BatchSettingsResult) {
   if (result.probe)
     void load()
   if (result.autoLogin)
     void loadLogin()
+  if (result.account) {
+    void loadPanel()
+    void load()
+    void loadLogin()
+  }
+  detailRefreshSeq.value++
 }
 
 watch(hours, load)
@@ -326,8 +350,10 @@ onUnmounted(() => { clearTimeout(noticeTimer); if (batch.value) batch.value.stop
       v-if="view.name === 'account'" :key="view.id" :id="view.id"
       :account="panelById.get(view.id)" :probe="currentProbe"
       :initial-tab="view.tab" :run="view.run" :models="models" :account-ids="accountNavIds"
+      :can-relogin="currentCanRelogin" :refresh-seq="detailRefreshSeq" :notice="notice" :notice-tone="noticeTone"
       @back="back" @patch="view.name === 'account' && patch(view.id, $event)" @login-updated="refresh"
       @select="switchAccount" @update:tab="t => { if (view.name === 'account') view = { ...view, tab: t } }"
+      @relogin="openRelogin([view.id])" @configure="batchConfig([view.id], true)"
     />
     <SettingsPage v-else-if="view.name === 'settings'" v-model:tab="settingsTab" :overview="overview" @back="back" @changed="() => { refresh(); loadModels() }" />
     <div v-else-if="view.name === 'import'" class="probe-detail-page">
@@ -339,7 +365,7 @@ onUnmounted(() => { clearTimeout(noticeTimer); if (batch.value) batch.value.stop
           <h1 class="m-0 text-lg font-semibold text-z-text">导入账号</h1>
         </div>
       </header>
-      <LoginPage @accounts-changed="refresh" />
+      <LoginPage @accounts-changed="refresh" @open-account="id => { refresh(); openAccount(id, 'probe') }" />
     </div>
     <div v-show="view.name === 'list'">
       <header class="monitor-header">
@@ -422,6 +448,8 @@ onUnmounted(() => { clearTimeout(noticeTimer); if (batch.value) batch.value.stop
       :models="models"
       :login-info="loginLoadedMap"
       :config="overview?.config ?? null"
+      :accounts="panelById"
+      :single-mode="batchConfigSingle"
       @done="batchConfigDone"
       @partial-saved="batchConfigPartialSaved"
     />

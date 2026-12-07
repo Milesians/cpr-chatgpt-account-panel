@@ -1,9 +1,11 @@
+import type { Account } from '../src/api.ts'
 import type { AccountLoginStatus } from '../src/login/helpers.ts'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   canSubmitBatchSettings,
   formatBatchSettingsNotice,
+  summarizeAccountSelection,
   summarizeAutoLoginSelection,
 } from '../src/probe/batch-settings.ts'
 
@@ -178,5 +180,74 @@ test('formatBatchSettingsNotice formats single and combined results accurately',
       probe: { updated: 2, method: 'turnstate' },
     }),
     '自动重登未生效（跳过 2 个未存密码的账号）；已更新 2 个账号的测票配置',
+  )
+})
+
+test('summarizeAccountSelection counts disabled and warning proxy accounts', () => {
+  assert.equal(summarizeAccountSelection(['a'], null), null)
+  const map = new Map<string, Account>([
+    ['a', { id: 'a', enabled: true, proxy: { kind: 'saved', id: 'p1', enabled: true } } as Account],
+    ['b', { id: 'b', enabled: false, proxy: { kind: 'saved', id: 'p2', enabled: false } } as Account],
+    ['c', { id: 'c', enabled: true, proxy: { kind: 'missing', id: 'p3' } } as Account],
+  ])
+  assert.deepEqual(summarizeAccountSelection(['a', 'b', 'c', 'missing'], map), {
+    total: 4,
+    disabled: 1,
+    proxyWarning: 2,
+  })
+})
+
+test('canSubmitBatchSettings and formatBatchSettingsNotice support account proxy/status/groups', () => {
+  assert.deepEqual(
+    canSubmitBatchSettings({
+      accountCount: 2,
+      autoLogin: 'keep',
+      hasProbeChange: false,
+      hasAccountChange: true,
+      hasGroupConflict: false,
+      autoLoginStats: null,
+    }),
+    { canSubmit: true },
+  )
+
+  assert.deepEqual(
+    canSubmitBatchSettings({
+      accountCount: 2,
+      autoLogin: 'keep',
+      hasProbeChange: false,
+      hasAccountChange: true,
+      hasGroupConflict: true,
+      autoLoginStats: null,
+    }),
+    {
+      canSubmit: false,
+      disabledReason: '同一个分组不能同时选择加入和移出',
+    },
+  )
+
+  assert.equal(
+    formatBatchSettingsNotice({
+      account: {
+        updated: 4,
+        proxyLabel: '新加坡 新线路',
+        enabled: false,
+        addedGroups: 1,
+        groupsChanged: 3,
+      },
+    }),
+    '已将 4 个账号代理切为「新加坡 新线路」；已停用 4 个账号；已调整 3 个账号的分组',
+  )
+
+  assert.equal(
+    formatBatchSettingsNotice({
+      autoLogin: { enabled: true, updated: 2, changed: 1, skippedNoPassword: 1 },
+      account: {
+        updated: 3,
+        proxyLabel: '直连',
+        addedGroups: 1,
+        groupsChanged: 0,
+      },
+    }),
+    '已为 2 个账号开启自动重登（跳过 1 个未存密码的账号）；已将 3 个账号切换为直连；所选账号分组无需变更',
   )
 })

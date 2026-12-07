@@ -661,6 +661,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
   font-size: 12px;
   color: var(--z-color-text-secondary);
 }

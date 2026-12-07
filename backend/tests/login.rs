@@ -1572,3 +1572,300 @@ async fn invalid_batch_auto_login_changes_nothing() {
     }
     assert!(!host.calls.iter().any(|c| c == "host.state.put"));
 }
+
+fn push_password_login_flow(host: &mut FakeHost) {
+    host.http.extend([
+        redirect("https://auth.openai.com/log-in"),
+        status(200, json!({})),
+        ok(json!({"token": "t1", "proofofwork": {"required": false}})),
+        ok(json!({"page": {"type": "password"}})),
+        ok(json!({"token": "t2", "proofofwork": {"required": false}})),
+        redirect("http://127.0.0.1:1455/auth/callback?code=new_code&state=__OAUTH_STATE__"),
+    ]);
+}
+
+#[tokio::test]
+async fn import_assigns_selected_groups_and_enables_auto_login() {
+    let mut host = FakeHost::new(&[]);
+    host.cpr_proxies
+        .push(("proxy-new".into(), "新代理".into(), true));
+    host.cpr_groups = vec![
+        json!({"id": "grp_prod", "name": "主力池", "color": "#22C55EFF", "enabled": true}),
+        json!({"id": "grp_bak", "name": "备用组", "color": "#3B82F6FF", "enabled": false}),
+    ];
+    push_password_login_flow(&mut host);
+
+    let mut peer = Peer::start(test_config()).await;
+    let (code, body) = peer
+        .api(
+            "POST",
+            "api/login/import",
+            "",
+            Some(json!({
+                "email": "fresh-grouped@example.com",
+                "password": TEST_PASSWORD,
+                "totp": TEST_TOTP,
+                "kind": "personal",
+                "proxyId": "proxy-new",
+                "groupIds": ["grp_prod", "grp_bak", "grp_prod"],
+                "autoLoginEnabled": true,
+                "saveCredentials": true,
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    let account_id = body["accountId"].as_str().unwrap().to_owned();
+    assert_eq!(body["autoLoginEnabled"], true);
+    assert_eq!(body["groupIds"], json!(["grp_prod", "grp_bak"]));
+    assert!(body.get("groupWarning").is_none());
+    assert_eq!(
+        host.cpr_account_groups.get(&account_id),
+        Some(&vec!["grp_prod".to_owned(), "grp_bak".to_owned()])
+    );
+    assert_eq!(host.cpr_batch_update_calls.len(), 1);
+    assert_eq!(
+        host.get("login", &account_id).unwrap()["autoLoginEnabled"],
+        true
+    );
+
+    let (code, status_res) = peer
+        .api(
+            "GET",
+            "api/login/status",
+            &format!("id={account_id}"),
+            None,
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{status_res}");
+    assert_eq!(status_res["account"]["hasPassword"], true);
+    assert_eq!(status_res["account"]["hasTotp"], true);
+    assert_eq!(status_res["account"]["autoLoginEnabled"], true);
+}
+
+#[tokio::test]
+async fn import_rejects_missing_group_before_login_and_warns_when_batch_update_fails() {
+    // 1. 分组不存在时在发起上游登录前直接返回 409
+    let mut host = FakeHost::new(&[]);
+    host.cpr_groups =
+        vec![json!({"id": "grp_prod", "name": "主力池", "color": "#22C55EFF", "enabled": true})];
+    let mut peer = Peer::start(test_config()).await;
+    let (code, body) = peer
+        .api(
+            "POST",
+            "api/login/import",
+            "",
+            Some(json!({
+                "email": "fresh@example.com",
+                "password": TEST_PASSWORD,
+                "kind": "personal",
+                "proxyId": "",
+                "groupIds": ["grp_missing"],
+                "autoLoginEnabled": true,
+                "saveCredentials": true,
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body["error"]["code"], "group_unavailable");
+    assert_nothing_sent(&host);
+    assert!(host.cpr_oauth_starts.is_empty());
+
+    // 2. 建号成功后 batch-update 失败不回滚已保存账号，返回 groupWarning
+    host.cpr_batch_update_fail = true;
+    push_password_login_flow(&mut host);
+    let (code, body) = peer
+        .api(
+            "POST",
+            "api/login/import",
+            "",
+            Some(json!({
+                "email": "fresh-warn@example.com",
+                "password": TEST_PASSWORD,
+                "kind": "personal",
+                "proxyId": "",
+                "groupIds": ["grp_prod"],
+                "autoLoginEnabled": true,
+                "saveCredentials": true,
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    let account_id = body["accountId"].as_str().unwrap();
+    assert_eq!(body["autoLoginEnabled"], true);
+    assert_eq!(body["groupIds"], json!([]));
+    assert!(body["groupWarning"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(
+        host.get("login", account_id).unwrap()["autoLoginEnabled"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn import_replace_existing_preserves_groups_and_existing_auto_login() {
+    let mut host = FakeHost::new(&["acct_a"]);
+    host.accounts[0]["plan_type"] = json!("plus");
+    host.cpr_account_proxies.insert("acct_a".into(), None);
+    host.cpr_groups =
+        vec![json!({"id": "grp_prod", "name": "主力池", "color": "#22C55EFF", "enabled": true})];
+    host.cpr_account_groups
+        .insert("acct_a".into(), vec!["grp_keep".into()]);
+    let mut peer = Peer::start(test_config()).await;
+
+    // 先手动打开 acct_a 原有的自动重登
+    save_and_enable_auto_login(&mut peer, &mut host).await;
+    assert_eq!(
+        host.get("login", "acct_a").unwrap()["autoLoginEnabled"],
+        true
+    );
+
+    // 1. 覆盖重登时未传/未勾选 autoLoginEnabled，不得关闭原有自动重登，且不调用 batch-update
+    host.http.extend([
+        redirect("https://auth.openai.com/log-in"),
+        status(200, json!({})),
+        ok(json!({"token": "t1", "proofofwork": {"required": false}})),
+        ok(json!({"page": {"type": "password"}})),
+        ok(json!({"token": "t2", "proofofwork": {"required": false}})),
+        redirect("http://localhost:1455/auth/callback?code=c1&state=__OAUTH_STATE__"),
+        ok(json!({
+            "access_token": make_jwt("acct_a@example.com", "chatgpt-acct_a", "plus"),
+            "refresh_token": NEW_REFRESH_TOKEN,
+            "id_token": ""
+        })),
+    ]);
+    let (code, body) = peer
+        .api(
+            "POST",
+            "api/login/import",
+            "",
+            Some(json!({
+                "email": "acct_a@example.com",
+                "password": TEST_PASSWORD,
+                "kind": "personal",
+                "groupIds": ["grp_prod"],
+                "autoLoginEnabled": false,
+                "replaceExisting": true,
+                "saveCredentials": true,
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["account"]["autoLoginEnabled"], true);
+    assert!(host.cpr_batch_update_calls.is_empty());
+    assert_eq!(
+        host.cpr_account_groups.get("acct_a"),
+        Some(&vec!["grp_keep".to_owned()])
+    );
+
+    // 2. 把 acct_a 的自动重登关闭后，覆盖重登勾选 autoLoginEnabled: true 会重新开启它（仍不改分组）
+    let (code, _) = peer
+        .api(
+            "POST",
+            "api/login/auto-login",
+            "",
+            Some(json!({"accountId": "acct_a", "enabled": false})),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200);
+    host.http.extend([
+        redirect("https://auth.openai.com/log-in"),
+        status(200, json!({})),
+        ok(json!({"token": "t1", "proofofwork": {"required": false}})),
+        ok(json!({"page": {"type": "password"}})),
+        ok(json!({"token": "t2", "proofofwork": {"required": false}})),
+        redirect("http://localhost:1455/auth/callback?code=c2&state=__OAUTH_STATE__"),
+        ok(json!({
+            "access_token": make_jwt("acct_a@example.com", "chatgpt-acct_a", "plus"),
+            "refresh_token": NEW_REFRESH_TOKEN,
+            "id_token": ""
+        })),
+    ]);
+    let (code, body) = peer
+        .api(
+            "POST",
+            "api/login/import",
+            "",
+            Some(json!({
+                "email": "acct_a@example.com",
+                "password": TEST_PASSWORD,
+                "kind": "personal",
+                "groupIds": ["grp_prod"],
+                "autoLoginEnabled": true,
+                "replaceExisting": true,
+                "saveCredentials": true,
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["account"]["autoLoginEnabled"], true);
+    assert_eq!(
+        host.get("login", "acct_a").unwrap()["autoLoginEnabled"],
+        true
+    );
+    assert!(host.cpr_batch_update_calls.is_empty());
+}
+
+#[tokio::test]
+async fn browser_login_saves_groups_credentials_and_auto_login() {
+    let mut host = FakeHost::new(&[]);
+    host.cpr_proxies
+        .push(("proxy-new".into(), "新代理".into(), true));
+    host.cpr_groups =
+        vec![json!({"id": "grp_prod", "name": "主力池", "color": "#22C55EFF", "enabled": true})];
+    let mut peer = Peer::start(test_config()).await;
+
+    let (code, start) = peer
+        .api(
+            "POST",
+            "api/login/oauth/start",
+            "",
+            Some(json!({
+                "email": "manual-grouped@example.com",
+                "kind": "personal",
+                "proxyId": "proxy-new",
+                "groupIds": ["grp_prod"],
+                "autoLoginEnabled": true,
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{start}");
+
+    let state = host.last_oauth_state.clone();
+    let (code, done) = peer
+        .api(
+            "POST",
+            "api/login/oauth/complete",
+            "",
+            Some(json!({
+                "email": "manual-grouped@example.com",
+                "kind": "personal",
+                "callbackUrl": format!("http://127.0.0.1:1455/auth/callback?code=browser_code&state={state}"),
+                "password": TEST_PASSWORD,
+                "totp": TEST_TOTP,
+                "autoLoginEnabled": true,
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{done}");
+    let account_id = done["accountId"].as_str().unwrap();
+    assert_eq!(done["hasPassword"], true);
+    assert_eq!(done["hasTotp"], true);
+    assert_eq!(done["autoLoginEnabled"], true);
+    assert_eq!(done["groupIds"], json!(["grp_prod"]));
+    assert_eq!(
+        host.cpr_account_groups.get(account_id),
+        Some(&vec!["grp_prod".to_owned()])
+    );
+    let stored = host.get("login", account_id).unwrap();
+    assert_eq!(stored["password"], TEST_PASSWORD);
+    assert_eq!(stored["totp"], TEST_TOTP);
+    assert_eq!(stored["autoLoginEnabled"], true);
+}

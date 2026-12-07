@@ -8,7 +8,7 @@ import { copyText } from '../../clipboard'
 import BillingPanel from '../../components/BillingPanel.vue'
 import DevicesPanel from '../../components/DevicesPanel.vue'
 import UsagePanel from '../../components/UsagePanel.vue'
-import { formatPlanName } from '../../format'
+import { formatPlanName, normalizeGroupColor, proxyDisplay } from '../../format'
 import AccountLogin from '../../login/AccountLogin.vue'
 import AccountDetail from './AccountDetail.vue'
 
@@ -21,6 +21,10 @@ const props = defineProps<{
   initialTab: DetailTab
   run?: string
   accountIds?: string[]
+  canRelogin?: boolean
+  refreshSeq?: number
+  notice?: string
+  noticeTone?: 'ok' | 'error'
 }>()
 const emit = defineEmits<{
   back: []
@@ -28,10 +32,13 @@ const emit = defineEmits<{
   loginUpdated: []
   select: [id: string]
   'update:tab': [tab: DetailTab]
+  relogin: []
+  configure: []
 }>()
 const tab = ref(props.initialTab)
 const visited = ref(new Set<DetailTab>([props.initialTab]))
-const loginRefreshSeq = ref(0)
+const localLoginRefreshSeq = ref(0)
+const effectiveLoginRefreshSeq = computed(() => (props.refreshSeq ?? 0) + localLoginRefreshSeq.value)
 const options = computed(() => [
   { label: '探测记录', value: 'probe' },
   ...props.account
@@ -44,6 +51,7 @@ const options = computed(() => [
 ])
 const summary = computed(() => props.account ?? props.probe)
 const displayIdentity = computed(() => summary.value?.email || summary.value?.name || props.id)
+const proxyInfo = computed(() => proxyDisplay(props.account?.proxy))
 
 const navIds = computed(() => props.accountIds ?? [])
 const currentIndex = computed(() => navIds.value.indexOf(props.id))
@@ -71,7 +79,7 @@ function select(next: DetailTab) {
 }
 
 function onDevicesLoginUpdated() {
-  loginRefreshSeq.value++
+  localLoginRefreshSeq.value++
   emit('loginUpdated')
 }
 
@@ -121,9 +129,30 @@ onUnmounted(() => {
             <Copy v-else :size="14" aria-hidden="true" />
           </button>
         </div>
-        <p class="m-0 mt-0.5 flex flex-wrap items-center gap-2 text-z-xs text-z-text-tertiary">
+        <p class="m-0 mt-0.5 flex flex-wrap items-center gap-1.5 text-z-xs text-z-text-tertiary">
           <span v-if="summary?.plan_type" class="account-plan">{{ formatPlanName(summary.plan_type) }}</span>
           <span v-if="summary && !summary.enabled" class="text-z-warning-text">已停用</span>
+          <span
+            v-if="proxyInfo"
+            class="header-proxy-pill"
+            :data-tone="proxyInfo.tone"
+            :title="proxyInfo.tooltip"
+          >
+            代理：{{ proxyInfo.label }}<template v-if="proxyInfo.sublabel && proxyInfo.tone === 'warn'">（{{ proxyInfo.sublabel }}）</template>
+          </span>
+          <span
+            v-for="g in account?.groups ?? []"
+            :key="g.id"
+            class="group-pill"
+            :data-disabled="!g.enabled || undefined"
+            :title="g.enabled ? `分组：${g.name}` : `分组：${g.name}（已停用）`"
+          >
+            <i v-if="normalizeGroupColor(g.color)" class="group-dot" :style="{ backgroundColor: normalizeGroupColor(g.color)! }" aria-hidden="true" />
+            <span class="truncate">{{ g.name }}</span>
+          </span>
+          <button v-if="account" type="button" class="inline-action-btn" @click="emit('configure')">
+            调整代理/分组
+          </button>
           <span v-if="summary?.email && summary.name !== summary.email">{{ summary.name }}</span>
         </p>
       </div>
@@ -155,12 +184,51 @@ onUnmounted(() => {
       </div>
     </header>
 
-    <AccountDetail v-if="visited.has('probe')" v-show="tab === 'probe'" :account-id="id" :models="models" :initial-run="run" />
+    <p v-if="notice" class="probe-banner" :class="noticeTone === 'error' ? 'probe-banner-error' : 'probe-banner-ok'" :role="noticeTone === 'error' ? 'alert' : 'status'">
+      {{ notice }}
+    </p>
+
+    <AccountDetail
+      v-if="visited.has('probe')"
+      v-show="tab === 'probe'"
+      :account-id="id"
+      :models="models"
+      :initial-run="run"
+      :can-relogin="canRelogin"
+      :show-access-shortcut="Boolean(account)"
+      :refresh-seq="refreshSeq"
+      @relogin="emit('relogin')"
+      @open-access="select('access')"
+    />
     <template v-if="account">
-      <BillingPanel v-if="visited.has('billing')" v-show="tab === 'billing'" :account-id="id" :payment="account.payment" :blocked="account.blocker?.message ?? null" :active="tab === 'billing'" @payment="payment => emit('patch', { payment })" />
-      <UsagePanel v-if="visited.has('usage')" v-show="tab === 'usage'" :account-id="id" :summary="account.usage" :blocked="account.blocker?.message ?? null" :active="tab === 'usage'" @checked="usage => emit('patch', { usage })" />
+      <BillingPanel
+        v-if="visited.has('billing')"
+        v-show="tab === 'billing'"
+        :account-id="id"
+        :payment="account.payment"
+        :blocked="account.blocker?.message ?? null"
+        :active="tab === 'billing'"
+        :can-relogin="canRelogin"
+        can-open-access
+        @payment="payment => emit('patch', { payment })"
+        @relogin="emit('relogin')"
+        @open-access="select('access')"
+      />
+      <UsagePanel
+        v-if="visited.has('usage')"
+        v-show="tab === 'usage'"
+        :account-id="id"
+        :summary="account.usage"
+        :blocked="account.blocker?.message ?? null"
+        :active="tab === 'usage'"
+        :can-relogin="canRelogin"
+        can-open-access
+        @checked="usage => emit('patch', { usage })"
+        @relogin="emit('relogin')"
+        @open-access="select('access')"
+      />
       <div v-if="visited.has('access')" v-show="tab === 'access'" class="probe-detail-page">
-        <AccountLogin :account-id="id" :refresh-seq="loginRefreshSeq" @updated="emit('loginUpdated')" />
+        <AccountLogin :account-id="id" :refresh-seq="effectiveLoginRefreshSeq" @updated="emit('loginUpdated')" />
         <DevicesPanel
           :account-id="id"
           :account-name="account.name"
@@ -168,6 +236,7 @@ onUnmounted(() => {
           :plan-type="account.plan_type"
           :blocked="account.blocker?.message ?? null"
           :active="tab === 'access'"
+          :can-relogin="canRelogin"
           @login-updated="onDevicesLoginUpdated"
         />
       </div>

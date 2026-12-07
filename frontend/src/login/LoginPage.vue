@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import type { ApiError } from '../api'
+import type { CprGroup } from '../probe/api'
 import type { ImportProxy } from './client'
 import type {
   LoginChoice,
   PasteReport,
   QueuedImportTask,
 } from './helpers'
-import { ZButton, ZTag } from '@codex-proxy/ui'
+import { ZButton, ZSelect, ZTag } from '@codex-proxy/ui'
 import {
   Check,
   Copy,
@@ -20,16 +21,19 @@ import {
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { canOpenExternal, openExternal } from '../api'
 import { copyText, selectField } from '../clipboard'
+import { api as probeApi } from '../probe/api'
 import { loginApi } from './client'
 import {
   buildImportQueue,
+  formatImportSuccessMessage,
   formatLoginError,
   loginChoices,
   needsManualOAuth,
   resolveImportAction,
+  validateSelectedImportGroups,
 } from './helpers'
 
-const emit = defineEmits<{ accountsChanged: [] }>()
+const emit = defineEmits<{ accountsChanged: [], openAccount: [accountId: string] }>()
 
 interface ImportExecutionState {
   status: 'idle' | 'running' | 'ok' | 'error'
@@ -45,6 +49,13 @@ const proxies = ref<ImportProxy[]>([])
 const proxyId = ref<string | null>(null)
 const loadingProxies = ref(false)
 const proxiesError = ref('')
+
+// CPR 分组（可选多选，自动分组由插件维护不可选）与自动重登开关
+const groups = ref<CprGroup[]>([])
+const selectedGroupIds = ref<string[]>([])
+const loadingGroups = ref(false)
+const groupsError = ref('')
+const autoLoginEnabled = ref(false)
 
 // 快速导入状态
 const pasteText = ref('')
@@ -63,6 +74,8 @@ const manualTarget = ref<{
   line: number
   email: string
   kind: string
+  password?: string
+  totp?: string
 } | null>(null)
 const manualAuthUrl = ref('')
 const manualCallbackUrl = ref('')
@@ -97,6 +110,11 @@ const onlyExistingPending = computed(() =>
 
 const hasImportProgress = computed(() => importing.value || Object.keys(rowStates.value).length > 0)
 const missingProxy = computed(() => proxyId.value !== null && proxyId.value !== '' && !proxies.value.some(p => p.id === proxyId.value))
+const groupOptions = computed(() => groups.value.map(g => ({
+  label: g.plugin ? `${g.name}（自动分组，不可选）` : g.enabled ? g.name : `${g.name}（已停用）`,
+  value: g.id,
+  disabled: g.plugin,
+})))
 
 function selectedEgress(): string {
   const id = proxyId.value
@@ -105,6 +123,14 @@ function selectedEgress(): string {
   if (id && !proxies.value.some(p => p.id === id && p.enabled))
     throw new Error('所选代理不可用，请重新选择出口')
   return id
+}
+
+function selectedGroups(): string[] {
+  const ids = [...new Set(selectedGroupIds.value)]
+  const err = validateSelectedImportGroups(ids, groups.value)
+  if (err)
+    throw new Error(err)
+  return ids
 }
 
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -159,6 +185,20 @@ async function loadProxies() {
   }
 }
 
+async function loadGroups() {
+  loadingGroups.value = true
+  groupsError.value = ''
+  try {
+    groups.value = (await probeApi.cprGroups()).groups
+  }
+  catch (e) {
+    groupsError.value = (e as ApiError).message
+  }
+  finally {
+    loadingGroups.value = false
+  }
+}
+
 async function runPreview(text: string) {
   const seq = ++previewSeq
   previewing.value = true
@@ -202,9 +242,12 @@ async function runImportTasks(queue: QueuedImportTask[]) {
     return
   }
   let egress: string | undefined
+  let groupIds: string[] = []
   try {
-    if (queue.some(task => task.action === 'create'))
+    if (queue.some(task => task.action === 'create')) {
       egress = selectedEgress()
+      groupIds = selectedGroups()
+    }
   }
   catch (e) {
     importError.value = (e as Error).message
@@ -225,7 +268,7 @@ async function runImportTasks(queue: QueuedImportTask[]) {
       break
     rowStates.value[task.line] = { status: 'running' }
     try {
-      await executeImportTask(task, undefined, egress)
+      await executeImportTask(task, undefined, egress, groupIds)
       succeeded += 1
     }
     catch {
@@ -239,7 +282,7 @@ async function runImportTasks(queue: QueuedImportTask[]) {
   importing.value = false
   const stoppedText = stopRequested.value ? '（已手动停止）' : ''
   importNotice.value = `导入执行结束${stoppedText}：成功 ${succeeded} 个，失败 ${failed} 个`
-  await loadProxies()
+  await Promise.all([loadProxies(), loadGroups()])
   emit('accountsChanged')
 }
 
@@ -261,14 +304,18 @@ async function overwriteAndReloginExisting() {
   await handleStartImport()
 }
 
-async function executeImportTask(task: QueuedImportTask, choice?: LoginChoice, egress?: string) {
+async function executeImportTask(task: QueuedImportTask, choice?: LoginChoice, egress?: string, groupIds?: string[]) {
   try {
+    const targetGroups = task.action === 'create' ? (groupIds ?? selectedGroups()) : []
+    const wantAutoLogin = autoLoginEnabled.value
     const res = await loginApi.importAccount({
       email: task.email,
       password: task.password,
       ...(task.totp ? { totp: task.totp } : {}),
       kind: task.kind,
       ...(task.action === 'create' ? { proxyId: egress ?? selectedEgress() } : {}),
+      ...(task.action === 'create' && targetGroups.length ? { groupIds: targetGroups } : {}),
+      ...(wantAutoLogin ? { autoLoginEnabled: true } : {}),
       ...(choice?.kind === 'workspace' ? { workspaceId: choice.id } : {}),
       ...(choice?.kind === 'organization' ? { organizationId: choice.id } : {}),
       replaceExisting: task.action === 'update',
@@ -277,7 +324,15 @@ async function executeImportTask(task: QueuedImportTask, choice?: LoginChoice, e
     rowStates.value[task.line] = {
       status: 'ok',
       accountId: res.accountId,
-      message: task.action === 'update' ? '已更新令牌与已保存密码/2FA' : `已建入 CPR (${res.accountId})`,
+      message: formatImportSuccessMessage({
+        action: task.action,
+        accountId: res.accountId,
+        groupCount: res.groupIds?.length,
+        autoLoginEnabled: task.action === 'update'
+          ? Boolean(wantAutoLogin && res.account?.autoLoginEnabled)
+          : res.autoLoginEnabled,
+        groupWarning: res.groupWarning,
+      }),
     }
   }
   catch (e) {
@@ -316,16 +371,33 @@ async function toggleManualForImport(line: number, email: string, kind: string) 
     manualTarget.value = null
     return
   }
-  manualTarget.value = { line, email, kind }
+  const task = importQueue.value.find(t => t.line === line)
+  manualTarget.value = { line, email, kind, password: task?.password, totp: task?.totp }
   manualAuthUrl.value = ''
   manualCallbackUrl.value = ''
   manualError.value = ''
   manualCopied.value = false
   manualCopyFailed.value = false
   manualRedirectUrl.value = ''
+  let proxyId: string
+  let groupIds: string[]
+  try {
+    proxyId = selectedEgress()
+    groupIds = selectedGroups()
+  }
+  catch (e) {
+    manualError.value = (e as Error).message
+    return
+  }
   manualBusy.value = true
   try {
-    const r = await loginApi.oauthStart({ email, kind, proxyId: selectedEgress() })
+    const r = await loginApi.oauthStart({
+      email,
+      kind,
+      proxyId,
+      ...(groupIds.length ? { groupIds } : {}),
+      ...(autoLoginEnabled.value ? { autoLoginEnabled: true } : {}),
+    })
     manualAuthUrl.value = r.authorizeUrl
     manualRedirectUrl.value = r.redirectUrl
   }
@@ -348,16 +420,25 @@ async function submitManualCallback() {
       email: target.email,
       kind: target.kind,
       callbackUrl: manualCallbackUrl.value.trim(),
+      ...(target.password ? { password: target.password } : {}),
+      ...(target.totp ? { totp: target.totp } : {}),
+      ...(autoLoginEnabled.value ? { autoLoginEnabled: true } : {}),
     })
     rowStates.value[target.line] = {
       status: 'ok',
       accountId: r.accountId,
-      message: '手动登录成功，已写回 CPR',
+      message: formatImportSuccessMessage({
+        action: 'manual',
+        accountId: r.accountId,
+        groupCount: r.groupIds?.length,
+        autoLoginEnabled: r.autoLoginEnabled,
+        groupWarning: r.groupWarning,
+      }),
     }
     manualTarget.value = null
     manualAuthUrl.value = ''
     manualCallbackUrl.value = ''
-    await loadProxies()
+    await Promise.all([loadProxies(), loadGroups()])
     emit('accountsChanged')
   }
   catch (e) {
@@ -392,13 +473,19 @@ function openManualUrl() {
   })
 }
 
-onMounted(loadProxies)
+onMounted(() => {
+  void loadProxies()
+  void loadGroups()
+})
 </script>
 
 <template>
   <div class="detail-page">
     <p v-if="proxiesError" class="banner banner-error" role="alert">
       读不到 CPR 的代理：{{ proxiesError }}
+    </p>
+    <p v-if="groupsError" class="banner banner-warn" role="status">
+      读不到 CPR 的分组：{{ groupsError }}（不影响不分组导入）
     </p>
 
     <section class="detail-card" aria-label="批量粘贴导入">
@@ -427,22 +514,45 @@ onMounted(loadProxies)
         aria-label="导入账号文本"
       />
 
+      <div class="flex flex-wrap items-center gap-3 text-xs">
+        <label class="inline-flex min-w-0 max-w-full flex-wrap items-center gap-2 text-z-text-secondary">
+          <span class="whitespace-nowrap">新账号出口：</span>
+          <select v-model="proxyId" class="cp-select w-72 max-w-full" aria-label="新账号出口" :disabled="loadingProxies || importing">
+            <option v-if="proxyId === null" :value="null" disabled>{{ loadingProxies ? '正在读取代理…' : '选择直连或代理' }}</option>
+            <option value="">直连（不使用代理）</option>
+            <option v-if="missingProxy" :value="proxyId" disabled>原代理已移除，请重新选择</option>
+            <option v-for="p in proxies" :key="p.id" :value="p.id" :disabled="!p.enabled">
+              {{ proxyLabel(p) }}
+            </option>
+          </select>
+        </label>
+
+        <div class="inline-flex min-w-0 max-w-full flex-wrap items-center gap-2 text-z-text-secondary">
+          <span class="whitespace-nowrap">新账号分组：</span>
+          <ZSelect
+            v-model="selectedGroupIds"
+            :options="groupOptions"
+            multiple
+            filterable
+            clearable
+            :loading="loadingGroups"
+            :disabled="importing"
+            :placeholder="loadingGroups ? '正在读取分组…' : groupOptions.length ? '可选，选择要加入的分组' : 'CPR 里暂无分组'"
+            class="w-72 max-w-full"
+            aria-label="新账号分组"
+          />
+        </div>
+      </div>
+
       <div class="flex flex-wrap items-center justify-between gap-3 text-xs">
         <div class="flex flex-wrap items-center gap-4">
-          <label class="inline-flex max-w-full flex-wrap items-center gap-2 text-z-text-secondary">
-            <span class="whitespace-nowrap">新账号出口：</span>
-            <select v-model="proxyId" class="cp-select w-72 max-w-full" aria-label="新账号出口" :disabled="loadingProxies || importing">
-              <option v-if="proxyId === null" :value="null" disabled>{{ loadingProxies ? '正在读取代理…' : '选择直连或代理' }}</option>
-              <option value="">直连（不使用代理）</option>
-              <option v-if="missingProxy" :value="proxyId" disabled>原代理已移除，请重新选择</option>
-              <option v-for="p in proxies" :key="p.id" :value="p.id" :disabled="!p.enabled">
-                {{ proxyLabel(p) }}
-              </option>
-            </select>
+          <label class="cp-check-label" title="导入成功并保存密码后，开启 401 / 令牌过期时自动重登一次">
+            <input v-model="autoLoginEnabled" type="checkbox" class="cp-check" :disabled="importing">
+            <span>开启 401 / 令牌过期时自动重登一次</span>
           </label>
 
           <label class="cp-check-label">
-            <input v-model="includeExistingUpdates" type="checkbox" class="cp-check">
+            <input v-model="includeExistingUpdates" type="checkbox" class="cp-check" :disabled="importing">
             <span>同时对 CPR 中已存在的同邮箱同类型账号重新登录并更新</span>
           </label>
         </div>
@@ -590,6 +700,14 @@ onMounted(loadProxies)
                         : rowStates[item.line]?.message
                     }}
                   </span>
+                  <ZButton
+                    v-if="rowStates[item.line]?.status === 'ok' && rowStates[item.line]?.accountId"
+                    size="small"
+                    :disabled="importing"
+                    @click="emit('openAccount', rowStates[item.line]!.accountId!)"
+                  >
+                    查看详情
+                  </ZButton>
                   <ZButton
                     v-for="c in rowStates[item.line]?.status === 'error' ? rowStates[item.line]?.choices ?? [] : []"
                     :key="c.kind + c.id"

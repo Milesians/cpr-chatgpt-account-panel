@@ -15,6 +15,7 @@ const props = defineProps<{
   accountName?: string
   accountEmail?: string | null
   planType?: string | null
+  canRelogin?: boolean
 }>()
 const emit = defineEmits<{ loginUpdated: [] }>()
 
@@ -218,9 +219,17 @@ function onReloginFailed(payload: { message: string }) {
       ChatGPT 设置页里这个登录的设备，打开即自动读取。CPR 正在使用的登录不能单独登出；「登出所有设备」会连它一起登出，之后需要重新登录。
     </p>
 
-    <p v-if="blocked" class="banner banner-warn">
-      {{ blocked }}
-    </p>
+    <div v-if="blocked" class="banner banner-warn flex flex-wrap items-center justify-between gap-2" role="status">
+      <span>{{ blocked }}</span>
+      <div class="inline-flex flex-wrap items-center gap-2">
+        <ZButton v-if="canRelogin" type="primary" size="small" :loading="reloginOpen" @click="quickRelogin">
+          <KeyRound :size="13" aria-hidden="true" /> 免输重登
+        </ZButton>
+        <ZButton size="small" @click="scrollToLogin">
+          去重新登录
+        </ZButton>
+      </div>
+    </div>
     <p v-if="error" class="banner banner-error" role="alert">
       {{ error }}
     </p>

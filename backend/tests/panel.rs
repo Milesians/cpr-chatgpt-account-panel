@@ -467,6 +467,14 @@ async fn list_resolves_bound_proxies_and_degrades_gracefully() {
     host.cpr_account_proxy_endpoints
         .insert("acct_direct".into(), None);
 
+    host.cpr_groups = vec![
+        json!({"id": "grp_prod", "name": "主力池", "color": "#22C55EFF", "enabled": true}),
+        json!({"id": "grp_bak", "name": "备用组", "color": "#3B82F6FF", "enabled": false}),
+    ];
+    host.cpr_account_groups.insert(
+        "acct_saved_on".into(),
+        vec!["grp_prod".into(), "grp_bak".into()],
+    );
     let mut peer = Peer::start(json!({})).await;
     let (code, body) = peer
         .api(
@@ -480,6 +488,17 @@ async fn list_resolves_bound_proxies_and_degrades_gracefully() {
     assert_eq!(code, 200, "{body}");
     let accounts = body["accounts"].as_array().unwrap();
     let by_id = |id: &str| accounts.iter().find(|a| a["id"] == id).unwrap()["proxy"].clone();
+    let groups_by_id =
+        |id: &str| accounts.iter().find(|a| a["id"] == id).unwrap()["groups"].clone();
+
+    assert_eq!(
+        groups_by_id("acct_saved_on"),
+        json!([
+            { "id": "grp_prod", "name": "主力池", "color": "#22C55EFF", "enabled": true },
+            { "id": "grp_bak", "name": "备用组", "color": "#3B82F6FF", "enabled": false },
+        ])
+    );
+    assert_eq!(groups_by_id("acct_direct"), json!([]));
 
     assert_eq!(
         by_id("acct_saved_on"),
@@ -547,7 +566,7 @@ async fn list_resolves_bound_proxies_and_degrades_gracefully() {
         })
     );
 
-    // 管理接口无权限或旧版本不支持时，list 仍成功且 proxy 为 null
+    // 管理接口无权限或旧版本不支持时，list 仍成功且 proxy 与 groups 为 null
     host.cpr_proxies_fail = false;
     host.cpr_admin_denied = true;
     let (code, body) = peer
@@ -562,5 +581,224 @@ async fn list_resolves_bound_proxies_and_degrades_gracefully() {
     assert_eq!(code, 200, "{body}");
     for acct in body["accounts"].as_array().unwrap() {
         assert!(acct["proxy"].is_null(), "{acct}");
+        assert!(acct["groups"].is_null(), "{acct}");
+    }
+}
+
+#[tokio::test]
+async fn batch_update_accounts_updates_proxies_status_and_incremental_groups() {
+    let mut host = FakeHost::new(&["acct_1", "acct_2", "acct_3"]);
+    host.cpr_proxies.extend([
+        ("proxy-next".into(), "新加坡节点".into(), true),
+        ("proxy-off".into(), "停用代理".into(), false),
+    ]);
+    host.cpr_groups = vec![
+        json!({"id": "grp_keep", "name": "保留组", "color": "#22C55EFF", "enabled": true}),
+        json!({"id": "grp_add", "name": "新增组", "color": "#3B82F6FF", "enabled": true}),
+        json!({"id": "grp_drop", "name": "移除组", "color": "#EF4444FF", "enabled": true}),
+    ];
+    let mut peer = Peer::start(json!({})).await;
+
+    // 先保存一条插件新建自动分组规则，确保 plugin_group_ids() 中记录该分组 ID
+    let (code, grp_res) = peer
+        .api(
+            "POST",
+            "api/probe/groups",
+            "",
+            Some(json!({
+                "enabled": true,
+                "rules": [{ "name": "测票正常", "color": "#22C55EFF", "levels": ["ok"] }],
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{grp_res}");
+    let plugin_grp_id = grp_res["status"]["rules"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()["group_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 三个账号初始分组各不相同，acct_1 还包含插件自动分组与原有保留组
+    host.cpr_account_groups.insert(
+        "acct_1".into(),
+        vec![plugin_grp_id.clone(), "grp_keep".into(), "grp_drop".into()],
+    );
+    host.cpr_account_groups
+        .insert("acct_2".into(), vec!["grp_add".into()]);
+    host.cpr_account_groups
+        .insert("acct_3".into(), vec!["grp_drop".into()]);
+
+    // 1. 同时切代理 + 停用 + 增量调整分组：
+    // acct_2 的分组未实际变化，仅保留更新 proxy/enabled；acct_1 与 acct_3 分别分桶保存新分组，且不丢插件自动分组
+    let (code, body) = peer
+        .api(
+            "POST",
+            "api/accounts/batch-update",
+            "",
+            Some(json!({
+                "accountIds": ["acct_1", "acct_2", "acct_3"],
+                "outboundProxyId": "proxy-next",
+                "enabled": false,
+                "addGroupIds": ["grp_add"],
+                "removeGroupIds": ["grp_drop"],
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "ok": true,
+            "updated": 3,
+            "proxyChanged": true,
+            "enabled": false,
+            "groupsChanged": 2,
+        })
+    );
+    for id in ["acct_1", "acct_2", "acct_3"] {
+        assert_eq!(
+            host.cpr_account_proxies.get(id).cloned().flatten(),
+            Some("proxy-next".to_owned())
+        );
+        assert_eq!(
+            host.accounts
+                .iter()
+                .find(|a| a["account_id"] == id)
+                .unwrap()["enabled"],
+            false
+        );
+    }
+    let acct1_groups = host.cpr_account_groups.get("acct_1").unwrap();
+    assert!(acct1_groups.contains(&plugin_grp_id), "{acct1_groups:?}");
+    assert!(
+        acct1_groups.contains(&"grp_keep".to_owned()),
+        "{acct1_groups:?}"
+    );
+    assert!(
+        acct1_groups.contains(&"grp_add".to_owned()),
+        "{acct1_groups:?}"
+    );
+    assert!(
+        !acct1_groups.contains(&"grp_drop".to_owned()),
+        "{acct1_groups:?}"
+    );
+    assert_eq!(
+        host.cpr_account_groups.get("acct_2"),
+        Some(&vec!["grp_add".to_owned()])
+    );
+    assert_eq!(
+        host.cpr_account_groups.get("acct_3"),
+        Some(&vec!["grp_add".to_owned()])
+    );
+
+    // 2. 仅切直连 + 重新启用
+    let (code, body) = peer
+        .api(
+            "POST",
+            "api/accounts/batch-update",
+            "",
+            Some(json!({
+                "accountIds": ["acct_1", "acct_2"],
+                "outboundProxyId": "",
+                "enabled": true,
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "ok": true,
+            "updated": 2,
+            "proxyChanged": true,
+            "enabled": true,
+            "groupsChanged": 0,
+        })
+    );
+    assert_eq!(host.cpr_account_proxies.get("acct_1"), Some(&None));
+    assert_eq!(host.cpr_account_proxies.get("acct_2"), Some(&None));
+
+    // 3. 仅改分组但目标账号已经与结果一致时跳过落盘
+    let calls_before = host.cpr_batch_update_calls.len();
+    let (code, body) = peer
+        .api(
+            "POST",
+            "api/accounts/batch-update",
+            "",
+            Some(json!({
+                "accountIds": ["acct_2"],
+                "addGroupIds": ["grp_add"],
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["updated"], 0);
+    assert_eq!(body["groupsChanged"], 0);
+    assert_eq!(host.cpr_batch_update_calls.len(), calls_before);
+
+    // 4. 校验各类非法请求
+    let bad_cases = [
+        (
+            400,
+            json!({"accountIds": [], "enabled": true}),
+            "invalid_request",
+        ),
+        (400, json!({"accountIds": ["acct_1"]}), "invalid_request"),
+        (
+            400,
+            json!({"accountIds": ["acct_1"], "addGroupIds": ["grp_add"], "removeGroupIds": ["grp_add"]}),
+            "invalid_request",
+        ),
+        (
+            400,
+            json!({"accountIds": ["acct_1"], "addGroupIds": [plugin_grp_id.clone()]}),
+            "plugin_group_forbidden",
+        ),
+        (
+            400,
+            json!({"accountIds": ["acct_1"], "removeGroupIds": [plugin_grp_id]}),
+            "plugin_group_forbidden",
+        ),
+        (
+            400,
+            json!({"accountIds": ["acct_1"], "addGroupIds": ["grp_nonexistent"]}),
+            "group_not_found",
+        ),
+        (
+            400,
+            json!({"accountIds": ["acct_1"], "outboundProxyId": "proxy_nonexistent"}),
+            "proxy_not_found",
+        ),
+        (
+            409,
+            json!({"accountIds": ["acct_1"], "outboundProxyId": "proxy-off"}),
+            "proxy_disabled",
+        ),
+        (
+            404,
+            json!({"accountIds": ["acct_1", "acct_missing"], "enabled": true}),
+            "not_found",
+        ),
+    ];
+    for (expected_status, req, expected_code) in bad_cases {
+        let (code, body) = peer
+            .api(
+                "POST",
+                "api/accounts/batch-update",
+                "",
+                Some(req.clone()),
+                &mut host,
+            )
+            .await;
+        assert_eq!(code, expected_status, "{req}: {body}");
+        assert_eq!(body["error"]["code"], expected_code, "{req}: {body}");
     }
 }

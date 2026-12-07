@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { CodexUsage, UsageSummary } from '../api'
 import { ZButton, ZSegmented } from '@codex-proxy/ui'
-import { RefreshCw, Sparkles } from '@lucide/vue'
+import { KeyRound, RefreshCw, Sparkles } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 import { api } from '../api'
 import { compact, dateTime, percent, shortDate, unitNote } from '../format'
@@ -9,8 +9,19 @@ import { featureLabel, isWork, slotColour, slotOf, surfaceLabel } from '../surfa
 import DailyChart from './DailyChart.vue'
 import ShareBars from './ShareBars.vue'
 
-const props = defineProps<{ accountId: string, summary: UsageSummary | null, blocked: string | null, active?: boolean }>()
-const emit = defineEmits<{ checked: [summary: UsageSummary] }>()
+const props = defineProps<{
+  accountId: string
+  summary: UsageSummary | null
+  blocked: string | null
+  active?: boolean
+  canRelogin?: boolean
+  canOpenAccess?: boolean
+}>()
+const emit = defineEmits<{
+  checked: [summary: UsageSummary]
+  relogin: []
+  openAccess: []
+}>()
 
 const days = ref('7')
 const ranges = [
@@ -120,9 +131,17 @@ function surfaceColour(key: string): string {
       经账号绑定的代理读取 ChatGPT 官方用量，不消耗额度，打开或切换天数时自动刷新。
     </p>
 
-    <p v-if="blocked" class="banner banner-warn">
-      {{ blocked }}
-    </p>
+    <div v-if="blocked" class="banner banner-warn flex flex-wrap items-center justify-between gap-2" role="status">
+      <span>{{ blocked }}</span>
+      <div v-if="canRelogin || canOpenAccess" class="inline-flex flex-wrap items-center gap-2">
+        <ZButton v-if="canRelogin" type="primary" size="small" @click="emit('relogin')">
+          <KeyRound :size="13" aria-hidden="true" /> 免输重登
+        </ZButton>
+        <ZButton v-if="canOpenAccess" size="small" @click="emit('openAccess')">
+          去重新登录
+        </ZButton>
+      </div>
+    </div>
     <p v-if="error" class="banner banner-error" role="alert">
       {{ error }}
     </p>

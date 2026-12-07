@@ -9,6 +9,8 @@ import {
   formatPlanWithKind,
   graceText,
   graceTooltip,
+  groupFilterOption,
+  groupSearchText,
   hasGracePeriod,
   hasHighWeeklyQuota,
   hasPaymentAnomaly,
@@ -18,6 +20,7 @@ import {
   matchesAccountFilter,
   money,
   needsCredentialRelogin,
+  normalizeGroupColor,
   paymentIssue,
   paymentTag,
   paymentText,
@@ -321,4 +324,30 @@ test('proxy display, filter option, and search text', () => {
     value: 'inline:http://192.0.2.44:7890',
     label: 'http://192.0.2.44:7890（自定义）',
   })
+})
+
+test('group color validation, filter option, and search text', () => {
+  assert.equal(normalizeGroupColor(' #22C55EFF '), '#22C55EFF')
+  assert.equal(normalizeGroupColor('#abc'), '#abc')
+  assert.equal(normalizeGroupColor('#123456'), '#123456')
+  assert.equal(normalizeGroupColor('red'), null)
+  assert.equal(normalizeGroupColor('url(javascript:alert(1))'), null)
+  assert.equal(normalizeGroupColor(''), null)
+
+  assert.equal(groupSearchText(null), '')
+  assert.equal(groupSearchText([
+    { id: 'grp_1', name: ' 主力池 ', color: '#22C55EFF', enabled: true },
+    { id: 'grp_2', name: '备用组', color: '#3B82F6FF', enabled: false },
+  ]), '主力池 备用组')
+
+  assert.deepEqual(groupFilterOption({
+    id: ' grp_1 ',
+    name: ' 主力池 ',
+    enabled: true,
+  }), { value: 'group:grp_1', label: '主力池' })
+  assert.deepEqual(groupFilterOption({
+    id: 'grp_2',
+    name: '备用组',
+    enabled: false,
+  }), { value: 'group:grp_2', label: '备用组（已停用）' })
 })
