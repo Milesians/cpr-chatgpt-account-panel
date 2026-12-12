@@ -333,15 +333,46 @@ impl Runner {
                             }
                         }
                     }
-                    store::save_with_notifications(
+                    let capture_degraded_signout = if run.status == Status::Done
+                        && run.verdict.as_ref().is_some_and(|v| v.level.abnormal())
+                    {
+                        store::degraded_signout_config(host)
+                            .await
+                            .ok()
+                            .is_some_and(|(cfg, _)| {
+                                cfg.enabled
+                                    && crate::probe::degraded_signout::matches_plan(
+                                        account, &cfg.plans,
+                                    )
+                            })
+                    } else {
+                        false
+                    };
+                    store::save_with_options(
                         host,
                         &run,
                         Some(version),
                         self.config.telegram_enabled,
+                        capture_degraded_signout,
                     )
                     .await?;
                     lock(&self.turnstate_finished).insert(account.account_id.clone());
-                    crate::probe::telegram::dispatch(host, &self.config, account).await;
+                    let mut dispatches = 1;
+                    if capture_degraded_signout
+                        && crate::probe::degraded_signout::execute_for_account(
+                            host,
+                            &self.config,
+                            account,
+                        )
+                        .await
+                    {
+                        dispatches = 2;
+                    }
+                    for _ in 0..dispatches {
+                        if !crate::probe::telegram::dispatch(host, &self.config, account).await {
+                            break;
+                        }
+                    }
                 }
                 Method::Modeltrace => {
                     let challenges = modeltrace::challenges()

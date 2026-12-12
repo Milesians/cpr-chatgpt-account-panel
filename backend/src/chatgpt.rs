@@ -207,6 +207,12 @@ impl<'a> Session<'a> {
         self.account.plan_type.as_deref()
     }
 
+    /// 打开会话时读到的 CPR 凭据版本号
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// 把一段要给浏览器的文字里的凭据抹掉
     #[must_use]
     pub fn leaks(&self, s: &str) -> bool {

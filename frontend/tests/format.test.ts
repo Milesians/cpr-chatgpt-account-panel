@@ -94,6 +94,8 @@ test('payment issues, subscription-only records, and grace period text', () => {
 
 test('plan formatting and kind labels', () => {
   assert.equal(formatPlanName('plus'), 'Plus')
+  assert.equal(formatPlanName('prolite'), 'ProLite')
+  assert.equal(formatPlanName('pro_lite'), 'ProLite')
   assert.equal(formatPlanName('PRO'), 'Pro')
   assert.equal(formatPlanName('team'), 'Team')
   assert.equal(formatPlanName('business'), 'Business')

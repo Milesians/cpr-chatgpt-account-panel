@@ -30,6 +30,12 @@ export interface AutoLoginAttempt {
   error?: string
 }
 
+export interface AutoLoginSignOut {
+  atMs: number
+  credentialRevision: number
+  source: string
+}
+
 export interface AccountLoginStatus {
   accountId: string
   name: string
@@ -44,6 +50,7 @@ export interface AccountLoginStatus {
   lastError?: StoredLoginError
   autoLoginEnabled: boolean
   autoLoginLast?: AutoLoginAttempt
+  autoLoginPausedBySignOut?: AutoLoginSignOut
   pendingOauth?: PendingOAuthView
 }
 

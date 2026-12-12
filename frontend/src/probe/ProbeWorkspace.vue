@@ -29,7 +29,7 @@ type Batch = 'subscription' | 'billing' | 'usage'
 const batchLabel: Record<Batch, string> = { subscription: '订阅查询', billing: '账单查询', usage: '用量查询' }
 
 const view = ref<View>({ name: 'list' })
-const settingsTab = ref<'groups' | 'notify'>('groups')
+const settingsTab = ref<'groups' | 'signout' | 'notify'>('groups')
 const overview = shallowRef<Overview | null>(null)
 const panel = shallowRef<Account[] | null>(null)
 const panelById = computed(() => new Map(panel.value?.map(a => [a.id, a])))
@@ -276,7 +276,7 @@ function switchAccount(id: string) {
   view.value = { name: 'account', id, tab: view.value.tab }
   nextTick(() => app()?.scrollTo({ top: 0 }))
 }
-function openSettings(tab: 'groups' | 'notify' = 'groups') {
+function openSettings(tab: 'groups' | 'signout' | 'notify' = 'groups') {
   settingsTab.value = tab
   leaveList({ name: 'settings' })
 }

@@ -354,6 +354,31 @@ export interface CprGroup {
   plugin: boolean
 }
 
+export type DegradedSignOutPlan = 'prolite' | 'pro'
+
+export interface DegradedSignOutRecord {
+  account_id: string
+  plan: string
+  from: Level
+  model: string
+  at_ms: number
+  success: boolean
+  signed_out: number
+  cpr_voided: boolean
+  error?: string
+}
+
+export interface DegradedSignOutView {
+  enabled: boolean
+  plans: string[]
+  enabled_since_ms: number
+  allowed_plans: DegradedSignOutPlan[]
+  status: {
+    updated_ms: number
+    records: DegradedSignOutRecord[]
+  }
+}
+
 export const api = {
   statuses: () => call<{ accounts: Record<string, ProbeStatus> }>('GET', 'api/probe/status'),
   overview: (hours = 24) => call<Overview>('GET', 'api/probe/overview', { hours: String(hours) }),
@@ -374,6 +399,8 @@ export const api = {
   previewGroups: () => call<GroupSyncPreview>('POST', 'api/probe/groups/preview', undefined, {}),
   syncGroups: () => call<GroupSyncResult>('POST', 'api/probe/groups/sync', undefined, {}),
   cprGroups: () => call<{ groups: CprGroup[] }>('GET', 'api/probe/groups/cpr'),
+  degradedSignOut: () => call<DegradedSignOutView>('GET', 'api/probe/degraded-signout'),
+  saveDegradedSignOut: (enabled: boolean, plans: string[]) => call<DegradedSignOutView>('POST', 'api/probe/degraded-signout', undefined, { enabled, plans }),
 }
 
 /** 发起一次探测；ModelTrace 由页面逐题推进，直到完成 */

@@ -5,13 +5,18 @@ import { ArrowLeft, RefreshCw } from '@lucide/vue'
 import { ref } from 'vue'
 import { api } from '../api'
 import { dateTime } from '../format'
+import DegradedSignOutPanel from './DegradedSignOutPanel.vue'
 import GroupsPanel from './GroupsPanel.vue'
 
 defineProps<{ overview: Overview | null }>()
 const emit = defineEmits<{ back: [], changed: [] }>()
-const tab = defineModel<'groups' | 'notify'>('tab', { default: 'groups' })
+const tab = defineModel<'groups' | 'signout' | 'notify'>('tab', { default: 'groups' })
 
-const tabs = [{ label: '自动分组', value: 'groups' }, { label: '通知与运行', value: 'notify' }]
+const tabs = [
+  { label: '自动分组', value: 'groups' },
+  { label: '降智自动登出', value: 'signout' },
+  { label: '通知与运行', value: 'notify' },
+]
 const syncing = ref(false)
 const testing = ref(false)
 const notice = ref('')
@@ -53,6 +58,10 @@ async function testTelegram() {
 
     <section v-if="tab === 'groups'" class="probe-detail-card">
       <GroupsPanel :overview="overview" @changed="emit('changed')" />
+    </section>
+
+    <section v-else-if="tab === 'signout'" class="probe-detail-card">
+      <DegradedSignOutPanel :overview="overview" @changed="emit('changed')" />
     </section>
 
     <template v-else>

@@ -462,6 +462,14 @@ onMounted(() => void loadStatus())
       上次登录失败（{{ dateTime(status.lastError.atMs) }}）：{{ formatLoginError(status.lastError.code, status.lastError.message) }}
     </p>
     <p
+      v-if="status?.autoLoginEnabled && status.autoLoginPausedBySignOut"
+      class="banner banner-warn"
+      role="status"
+    >
+      该账号已于 {{ dateTime(status.autoLoginPausedBySignOut.atMs) }}
+      {{ status.autoLoginPausedBySignOut.source === 'auto_degraded' ? '因判定降智自动' : '在界面手动' }}登出所有设备，已取消后台自动重登；手动重新登录写回新凭据后自动恢复。
+    </p>
+    <p
       v-if="status?.autoLoginLast && !status.autoLoginLast.success"
       class="banner banner-warn"
       role="status"

@@ -96,6 +96,8 @@ impl Scheduler {
         let accounts = host::openai_accounts(host).await?;
         // 先记受阻，确认的通知这一轮就能发出去
         self.track_blocked(runner, host, &accounts).await;
+        // 兜底消费未执行的降智自动登出；放在自动重登之前，避免对刚登出的账号误触发自动重登
+        crate::probe::degraded_signout::reconcile_pending(host, &runner.config, &accounts).await;
         crate::login::run_auto_relogins(login, host, &accounts, runner.config.telegram_enabled)
             .await;
         let mut delivered = 0;

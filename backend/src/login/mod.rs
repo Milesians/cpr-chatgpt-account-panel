@@ -125,6 +125,18 @@ struct StoredLoginRecord {
     /// 同一份失效凭据只自动尝试一次；重新登录后 CPR 的 credential_revision 会变化
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_login_trigger_key: Option<String>,
+    /// 界面手动或降智自动执行“登出所有设备”后的记录；重新登录拿到有效新凭据前取消自动重登
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_login_sign_out: Option<AutoLoginSignOut>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoLoginSignOut {
+    pub at_ms: i64,
+    pub credential_revision: u64,
+    /// `"manual"` 或 `"auto_degraded"`
+    pub source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +188,8 @@ pub struct AccountLoginStatus {
     pub auto_login_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_login_last: Option<AutoLoginAttempt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_login_paused_by_sign_out: Option<AutoLoginSignOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_oauth: Option<PendingOAuthView>,
 }
@@ -814,6 +828,8 @@ async fn handle_run_login(
             let now = now_ms();
             rec.last_login_at_ms = Some(now);
             rec.last_error = None;
+            rec.auto_login_sign_out = None;
+            rec.auto_login_signal = None;
             if let Some(enabled) = req.auto_login_enabled {
                 if enabled && !rec.auto_login_enabled {
                     rec.auto_login_signal = None;
@@ -1051,6 +1067,8 @@ async fn handle_oauth_complete(
         save_replaced_credential(host, &acct, &tokens, &rec.identity).await?;
         rec.last_login_at_ms = Some(now);
         rec.last_error = None;
+        rec.auto_login_sign_out = None;
+        rec.auto_login_signal = None;
         if rec.email.is_empty() && !tokens.identity.email.is_empty() {
             rec.email.clone_from(&tokens.identity.email);
         }
@@ -1725,6 +1743,11 @@ fn build_account_status(
         last_error: rec.last_error.clone(),
         auto_login_enabled: rec.auto_login_enabled,
         auto_login_last: rec.auto_login_last.clone(),
+        auto_login_paused_by_sign_out: rec
+            .auto_login_sign_out
+            .as_ref()
+            .filter(|s| is_suppressed_by_sign_out(acct, s, now))
+            .cloned(),
         pending_oauth,
     }
 }
@@ -1789,12 +1812,32 @@ struct AutoLoginTrigger {
     reason: String,
 }
 
+/// 账号是否处于手动/自动“登出所有设备”后的自动重登取消状态：
+/// 只有在凭据版本发生变化且 CPR 凭据处于有效未过期状态时，才视为已重新登录恢复。
+fn is_suppressed_by_sign_out(
+    acct: &AuthRuntimeAccount,
+    sign_out: &AutoLoginSignOut,
+    now: i64,
+) -> bool {
+    let cred_recovered = acct.credential_revision != sign_out.credential_revision
+        && acct.credential_state == "ready"
+        && !acct
+            .access_token_expires_at_ms
+            .is_some_and(|expires| expires <= now + 30_000);
+    !cred_recovered
+}
+
 async fn auto_login_trigger(
     host: &HostClient,
     acct: &AuthRuntimeAccount,
     rec: &StoredLoginRecord,
 ) -> Result<Option<AutoLoginTrigger>, PluginFault> {
     let now = now_ms();
+    if let Some(sign_out) = &rec.auto_login_sign_out
+        && is_suppressed_by_sign_out(acct, sign_out, now)
+    {
+        return Ok(None);
+    }
     let revision = acct.credential_revision;
     if matches!(acct.credential_state.as_str(), "expired" | "invalid") {
         return Ok(Some(AutoLoginTrigger {
@@ -1897,7 +1940,7 @@ pub(crate) async fn run_auto_relogins(
         {
             break;
         }
-        let rec = match load_record(host, &acct.account_id).await {
+        let mut rec = match load_record(host, &acct.account_id).await {
             Ok((rec, _)) => rec,
             Err(error) => {
                 host::log(
@@ -1910,6 +1953,24 @@ pub(crate) async fn run_auto_relogins(
                 continue;
             }
         };
+        if let Some(sign_out) = rec.auto_login_sign_out.clone() {
+            if is_suppressed_by_sign_out(acct, &sign_out, now_ms()) {
+                continue;
+            }
+            // 外部已手动重登并写入有效新凭据：清除登出抑制标记，恢复后续自动重登
+            if let Ok(Ok(updated)) = update_record(host, &acct.account_id, |r| {
+                if r.auto_login_sign_out.as_ref() == Some(&sign_out) {
+                    r.auto_login_sign_out = None;
+                }
+                Ok(())
+            })
+            .await
+            {
+                rec = updated;
+            } else {
+                rec.auto_login_sign_out = None;
+            }
+        }
         if !rec.auto_login_enabled || rec.password.as_ref().is_none_or(String::is_empty) {
             continue;
         }
@@ -2035,7 +2096,10 @@ pub(crate) async fn record_auth_failure(
         return;
     }
     match update_record(host, account_id, |rec| {
-        if rec.auto_login_enabled && rec.password.as_ref().is_some_and(|s| !s.is_empty()) {
+        if rec.auto_login_sign_out.is_none()
+            && rec.auto_login_enabled
+            && rec.password.as_ref().is_some_and(|s| !s.is_empty())
+        {
             rec.auto_login_signal = Some(AutoLoginSignal {
                 at_ms: now_ms(),
                 code: error.code.clone(),
@@ -2052,6 +2116,42 @@ pub(crate) async fn record_auth_failure(
             host::log(
                 host,
                 "auto_login_signal_failed",
+                LogLevel::Warn,
+                json!({"account_id": account_id, "code": format!("{:?}", error.code)}),
+            )
+            .await;
+        }
+    }
+}
+
+/// 记录界面手动或降智自动执行“登出所有设备”，在重新登录恢复有效凭据前取消后台自动重登。
+pub(crate) async fn record_sign_out(
+    host: &HostClient,
+    account_id: &str,
+    credential_revision: u64,
+    source: &str,
+) {
+    if account_id.is_empty() {
+        return;
+    }
+    let sign_out = AutoLoginSignOut {
+        at_ms: now_ms(),
+        credential_revision,
+        source: source.to_owned(),
+    };
+    match update_record(host, account_id, |rec| {
+        rec.auto_login_sign_out = Some(sign_out.clone());
+        rec.auto_login_signal = None;
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(_)) => {}
+        Err(error) => {
+            host::log(
+                host,
+                "auto_login_signout_record_failed",
                 LogLevel::Warn,
                 json!({"account_id": account_id, "code": format!("{:?}", error.code)}),
             )

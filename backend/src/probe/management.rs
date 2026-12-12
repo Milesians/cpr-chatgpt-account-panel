@@ -48,6 +48,8 @@ pub(crate) fn routes() -> Vec<ManagementRoute> {
         route("POST", "api/probe/groups"),
         route("POST", "api/probe/groups/preview"),
         route("POST", "api/probe/groups/sync"),
+        route("GET", "api/probe/degraded-signout"),
+        route("POST", "api/probe/degraded-signout"),
     ]
 }
 
@@ -173,6 +175,8 @@ async fn route(app: &Probe, call: &TypedCall<ManagementRequest>) -> Result<Value
         ("POST", "api/probe/groups") => save_groups(app, host, decode(call)?).await,
         ("POST", "api/probe/groups/preview") => preview_groups(app, host).await,
         ("POST", "api/probe/groups/sync") => sync_groups(app, host).await,
+        ("GET", "api/probe/degraded-signout") => degraded_signout_view(host).await,
+        ("POST", "api/probe/degraded-signout") => save_degraded_signout(host, decode(call)?).await,
         _ => Err(ApiError::new(404, "not_found", "没有这个接口")),
     }
 }
@@ -282,6 +286,32 @@ async fn sync_groups(app: &Probe, host: &HostClient) -> Result<Value, ApiError> 
     let mut out = json!(result);
     out["view"] = groups_view(app, host).await?;
     Ok(out)
+}
+
+async fn degraded_signout_view(host: &HostClient) -> Result<Value, ApiError> {
+    let (config, _) = store::degraded_signout_config(host).await?;
+    let (state, _) = store::degraded_signout_state(host).await?;
+    Ok(json!({
+        "enabled": config.enabled,
+        "plans": config.plans,
+        "enabled_since_ms": config.enabled_since_ms,
+        "allowed_plans": crate::probe::degraded_signout::ALLOWED_PLANS,
+        "status": state,
+    }))
+}
+
+async fn save_degraded_signout(
+    host: &HostClient,
+    input: crate::probe::degraded_signout::ConfigInput,
+) -> Result<Value, ApiError> {
+    let now = now_ms();
+    store::update_degraded_signout_config(host, |config| {
+        *config = crate::probe::degraded_signout::apply_input(config, input.clone(), now)?;
+        Ok(())
+    })
+    .await?
+    .map_err(ApiError::invalid)?;
+    degraded_signout_view(host).await
 }
 
 fn parse_query(query: &str) -> HashMap<String, String> {

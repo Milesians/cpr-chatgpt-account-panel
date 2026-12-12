@@ -128,6 +128,10 @@ pub enum NoticeKind {
     AutoLoginSucceeded,
     /// 账号级自动重登失败
     AutoLoginFailed,
+    /// 降智自动登出所有设备成功
+    AutoSignOutSucceeded,
+    /// 降智自动登出所有设备失败
+    AutoSignOutFailed,
 }
 
 impl NoticeKind {
@@ -141,6 +145,17 @@ impl NoticeKind {
 #[serde(rename_all = "camelCase")]
 pub struct AutoLoginNotice {
     pub trigger: String,
+    pub success: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoSignOutNotice {
+    pub plan: String,
+    pub signed_out: usize,
+    pub cpr_voided: bool,
     pub success: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -160,6 +175,8 @@ pub struct Notification {
     pub blocked: Option<Blocked>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_login: Option<AutoLoginNotice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_sign_out: Option<AutoSignOutNotice>,
     #[serde(default)]
     pub attempts: u32,
     #[serde(default)]

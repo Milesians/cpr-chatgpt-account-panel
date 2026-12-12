@@ -61,6 +61,9 @@ export const kindLabel: Record<Account['kind'], string> = { personal: '个人', 
 
 const PLAN_LABELS: Record<string, string> = {
   plus: 'Plus',
+  prolite: 'ProLite',
+  pro_lite: 'ProLite',
+  'pro-lite': 'ProLite',
   pro: 'Pro',
   team: 'Team',
   business: 'Business',

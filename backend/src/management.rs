@@ -134,8 +134,11 @@ async fn route(app: &App, call: &TypedCall<ManagementRequest>) -> Result<Value, 
         ("POST", "api/devices/sign-out") => {
             let req: SignOut = api::decode(call)?;
             let id = req.id.clone();
+            let is_all = req.all;
             let result = sign_out(host, req).await;
-            login::record_auth_failure(host, &id, result.as_ref().err()).await;
+            if !is_all {
+                login::record_auth_failure(host, &id, result.as_ref().err()).await;
+            }
             result
         }
         _ => Err(ApiError::new(404, "not_found", "没有这个接口")),
@@ -178,10 +181,19 @@ async fn sign_out(host: &HostClient, req: SignOut) -> Result<Value, ApiError> {
             .map_err(|(n, p)| partial(n, p))?;
         Ok(json!({"signed_out": done}))
     } else {
-        let out = devices::sign_out_all(&session)
-            .await
-            .map_err(|(o, p)| partial(o.signed_out, p))?;
-        Ok(json!({"signed_out": out.signed_out, "cpr_voided": out.cpr_voided}))
+        let revision = session.revision();
+        match devices::sign_out_all(&session).await {
+            Ok(out) => {
+                login::record_sign_out(host, &req.id, revision, "manual").await;
+                Ok(json!({"signed_out": out.signed_out, "cpr_voided": out.cpr_voided}))
+            }
+            Err((out, p)) => {
+                if out.cpr_voided || p.code == "cpr_voided_early" {
+                    login::record_sign_out(host, &req.id, revision, "manual").await;
+                }
+                Err(partial(out.signed_out, p))
+            }
+        }
     }
 }
 

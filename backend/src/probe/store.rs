@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::probe::fingerprint::Challenge;
 use crate::probe::health::{
-    AutoLoginNotice, Blocked, Health, HealthView, NoticeKind, Notification,
+    AutoLoginNotice, AutoSignOutNotice, Blocked, Health, HealthView, NoticeKind, Notification,
 };
 use crate::probe::host;
 use crate::probe::modeltrace::{Completion, ModelTraceResult};
@@ -31,6 +31,8 @@ const SETTINGS: &str = "settings";
 const SCHEDULES: &str = "schedules";
 const GROUPS: &str = "groups";
 const GROUPS_STATE: &str = "groups_state";
+const DEGRADED_SIGNOUT: &str = "degraded_signout";
+const DEGRADED_SIGNOUT_STATE: &str = "degraded_signout_state";
 const HISTORY: &str = "history";
 const RUNS: &str = "runs";
 
@@ -196,6 +198,15 @@ pub struct Summary {
     pub detail: bool,
 }
 
+/// 测票确认变为降智后待执行的自动登出事件
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDegradedSignOut {
+    pub run_id: String,
+    pub from: Level,
+    pub model: String,
+    pub at_ms: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct History {
     /// 最近的逐条摘要，旧的在前
@@ -219,6 +230,9 @@ struct History {
     /// 自动测票正因为账号本身的问题受阻（只记在测票的历史里）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blocked: Option<Blocked>,
+    /// 测票确认变为降智后待消费的自动登出任务（原子写入、原子取出，防重复执行）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_degraded_signout: Option<PendingDegradedSignOut>,
 }
 
 impl History {
@@ -264,11 +278,23 @@ impl History {
         }
     }
 
-    fn observe(&mut self, summary: &Summary, notifications: bool) {
+    fn observe(&mut self, summary: &Summary, notifications: bool, capture_degraded_signout: bool) {
         let health = self
             .health
             .get_or_insert_with(|| Health::from_history(&self.runs));
         let transition = health.observe(summary);
+        if let Some((from, to)) = transition {
+            if to == Level::Degraded && capture_degraded_signout {
+                self.pending_degraded_signout = Some(PendingDegradedSignOut {
+                    run_id: summary.id.clone(),
+                    from,
+                    model: summary.model.clone(),
+                    at_ms: summary.finished_ms,
+                });
+            } else if to == Level::Ok {
+                self.pending_degraded_signout = None;
+            }
+        }
         if !notifications {
             self.notifications.clear();
             return;
@@ -288,6 +314,7 @@ impl History {
                 at_ms: summary.finished_ms,
                 blocked: None,
                 auto_login: None,
+                auto_sign_out: None,
                 attempts: 0,
                 retry_at_ms: 0,
                 last_error: None,
@@ -549,6 +576,118 @@ pub async fn update_group_config(
     ))
 }
 
+/// 读降智自动登出统一配置和它的版本
+///
+/// # Errors
+/// 回调失败时返回错误
+pub async fn degraded_signout_config(
+    host: &HostClient,
+) -> Result<
+    (
+        crate::probe::degraded_signout::DegradedSignOutConfig,
+        Option<u64>,
+    ),
+    PluginFault,
+> {
+    Ok(
+        match host::state_get(host, SETTINGS, DEGRADED_SIGNOUT).await? {
+            Some(record) => (
+                serde_json::from_value(record.value).unwrap_or_default(),
+                Some(record.version),
+            ),
+            None => (
+                crate::probe::degraded_signout::DegradedSignOutConfig::default(),
+                None,
+            ),
+        },
+    )
+}
+
+/// 改降智自动登出统一配置；`change` 拒绝时不写入，并发修改时重读再改
+///
+/// # Errors
+/// 回调失败或一直冲突时返回错误
+pub async fn update_degraded_signout_config(
+    host: &HostClient,
+    mut change: impl FnMut(
+        &mut crate::probe::degraded_signout::DegradedSignOutConfig,
+    ) -> Result<(), String>,
+) -> Result<Result<crate::probe::degraded_signout::DegradedSignOutConfig, String>, PluginFault> {
+    for _ in 0..5 {
+        let (mut config, version) = degraded_signout_config(host).await?;
+        if let Err(reason) = change(&mut config) {
+            return Ok(Err(reason));
+        }
+        match host::state_put(host, SETTINGS, DEGRADED_SIGNOUT, encode(&config)?, version).await {
+            Ok(_) => return Ok(Ok(config)),
+            Err(error) if error.code == ErrorCode::Conflict => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(PluginFault::new(
+        ErrorCode::Conflict,
+        "设置被同时修改，请重试",
+    ))
+}
+
+/// 读降智自动登出运行记录和它的版本
+///
+/// # Errors
+/// 回调失败时返回错误
+pub async fn degraded_signout_state(
+    host: &HostClient,
+) -> Result<
+    (
+        crate::probe::degraded_signout::DegradedSignOutState,
+        Option<u64>,
+    ),
+    PluginFault,
+> {
+    Ok(
+        match host::state_get(host, SETTINGS, DEGRADED_SIGNOUT_STATE).await? {
+            Some(record) => (
+                serde_json::from_value(record.value).unwrap_or_default(),
+                Some(record.version),
+            ),
+            None => (
+                crate::probe::degraded_signout::DegradedSignOutState::default(),
+                None,
+            ),
+        },
+    )
+}
+
+/// 更新降智自动登出运行记录，并发冲突时重读再改
+///
+/// # Errors
+/// 回调失败或一直冲突时返回错误
+pub async fn update_degraded_signout_state(
+    host: &HostClient,
+    mut change: impl FnMut(&mut crate::probe::degraded_signout::DegradedSignOutState),
+) -> Result<(), PluginFault> {
+    for _ in 0..5 {
+        let (mut state, version) = degraded_signout_state(host).await?;
+        change(&mut state);
+        match host::state_put(
+            host,
+            SETTINGS,
+            DEGRADED_SIGNOUT_STATE,
+            encode(&state)?,
+            version,
+        )
+        .await
+        {
+            Ok(_) => return Ok(()),
+            Err(error) if error.code == ErrorCode::Conflict => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(PluginFault::new(
+        ErrorCode::Conflict,
+        "自动登出记录被同时修改，请重试",
+    ))
+}
+
 /// 改一个账号一种方法的设置；并发修改时重读再改
 ///
 /// # Errors
@@ -704,6 +843,7 @@ pub async fn set_blocked(
                 at_ms,
                 blocked: about,
                 auto_login: None,
+                auto_sign_out: None,
                 attempts: 0,
                 retry_at_ms: 0,
                 last_error: None,
@@ -729,6 +869,8 @@ const fn kind_name(kind: NoticeKind) -> &'static str {
         NoticeKind::Unblocked => "unblocked",
         NoticeKind::AutoLoginSucceeded => "auto-login-succeeded",
         NoticeKind::AutoLoginFailed => "auto-login-failed",
+        NoticeKind::AutoSignOutSucceeded => "auto-sign-out-succeeded",
+        NoticeKind::AutoSignOutFailed => "auto-sign-out-failed",
     }
 }
 
@@ -766,6 +908,7 @@ pub(crate) async fn enqueue_auto_login_notice(
             at_ms,
             blocked: None,
             auto_login: Some(notice.clone()),
+            auto_sign_out: None,
             attempts: 0,
             retry_at_ms: 0,
             last_error: None,
@@ -780,6 +923,83 @@ pub(crate) async fn enqueue_auto_login_notice(
     Err(PluginFault::new(
         ErrorCode::Conflict,
         "自动重登通知被同时修改",
+    ))
+}
+
+/// 原子取出账号待执行的降智自动登出事件；同一事件最多只会被一个执行者取走。
+pub(crate) async fn claim_pending_degraded_signout(
+    host: &HostClient,
+    account_id: &str,
+) -> Result<Option<PendingDegradedSignOut>, PluginFault> {
+    let key = history_key(account_id, Method::Turnstate);
+    for _ in 0..5 {
+        let (mut history, version) = history_record(host, account_id, Method::Turnstate).await?;
+        let Some(pending) = history.pending_degraded_signout.take() else {
+            return Ok(None);
+        };
+        let mut expired = Vec::new();
+        match put_history(host, &key, &mut history, version, &mut expired).await {
+            Ok(()) => {
+                delete_runs(host, expired).await?;
+                return Ok(Some(pending));
+            }
+            Err(error) if error.code == ErrorCode::Conflict => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(PluginFault::new(
+        ErrorCode::Conflict,
+        "自动登出状态被同时修改",
+    ))
+}
+
+/// 降智自动登出结果进入与测票共用的持久 TG 通知队列；TG 未开启时直接丢弃。
+pub(crate) async fn enqueue_auto_sign_out_notice(
+    host: &HostClient,
+    account_id: &str,
+    from: Level,
+    model: &str,
+    notice: &AutoSignOutNotice,
+    notifications: bool,
+) -> Result<(), PluginFault> {
+    if !notifications {
+        return Ok(());
+    }
+    let key = history_key(account_id, Method::Turnstate);
+    for _ in 0..5 {
+        let (mut history, version) = history_record(host, account_id, Method::Turnstate).await?;
+        let at_ms = crate::clock::now_ms();
+        history.enqueue(Notification {
+            id: format!(
+                "auto-sign-out-{}-{at_ms}",
+                if notice.success { "ok" } else { "failed" }
+            ),
+            kind: if notice.success {
+                NoticeKind::AutoSignOutSucceeded
+            } else {
+                NoticeKind::AutoSignOutFailed
+            },
+            from,
+            to: Level::Degraded,
+            model: model.to_owned(),
+            at_ms,
+            blocked: None,
+            auto_login: None,
+            auto_sign_out: Some(notice.clone()),
+            attempts: 0,
+            retry_at_ms: 0,
+            last_error: None,
+        });
+        let mut expired = Vec::new();
+        match put_history(host, &key, &mut history, version, &mut expired).await {
+            Ok(()) => return delete_runs(host, expired).await,
+            Err(error) if error.code == ErrorCode::Conflict => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(PluginFault::new(
+        ErrorCode::Conflict,
+        "自动登出通知被同时修改",
     ))
 }
 
@@ -877,6 +1097,20 @@ pub async fn save_with_notifications(
     version: Option<u64>,
     notifications: bool,
 ) -> Result<u64, PluginFault> {
+    save_with_options(host, run, version, notifications, false).await
+}
+
+/// Save health, notifications, and optional pending degraded sign-out in the same history CAS write.
+///
+/// # Errors
+/// Returns state storage or version conflict errors.
+pub async fn save_with_options(
+    host: &HostClient,
+    run: &Run,
+    version: Option<u64>,
+    notifications: bool,
+    capture_degraded_signout: bool,
+) -> Result<u64, PluginFault> {
     let version = host::state_put(host, RUNS, &run.id, encode(run)?, version).await?;
     let expired = upsert_summary(
         host,
@@ -884,6 +1118,7 @@ pub async fn save_with_notifications(
         &run.account_id,
         run.method,
         notifications,
+        capture_degraded_signout,
     )
     .await?;
     delete_runs(host, expired).await?;
@@ -897,6 +1132,7 @@ async fn upsert_summary(
     account_id: &str,
     method: Method,
     notifications: bool,
+    capture_degraded_signout: bool,
 ) -> Result<Vec<String>, PluginFault> {
     let key = history_key(account_id, method);
     for _ in 0..5 {
@@ -906,7 +1142,7 @@ async fn upsert_summary(
             .iter()
             .any(|s| s.id == summary.id && s.status != Status::Running);
         if method == Method::Turnstate && !completed {
-            history.observe(&summary, notifications);
+            history.observe(&summary, notifications, capture_degraded_signout);
         }
         match history.runs.iter_mut().find(|s| s.id == summary.id) {
             Some(existing) => *existing = summary.clone(),

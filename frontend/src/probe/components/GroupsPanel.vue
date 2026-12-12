@@ -53,11 +53,15 @@ const colors = [
   { label: '灰', value: '#6B7280FF' },
 ]
 // 常见的 ChatGPT 套餐；再加上 CPR 里账号现有的
-const commonPlans = ['free', 'plus', 'pro', 'team', 'business', 'enterprise', 'edu']
+const commonPlans = ['free', 'plus', 'prolite', 'pro', 'team', 'business', 'enterprise', 'edu']
 const planOptions = computed(() => [...new Set([...commonPlans, ...(view.value?.plans ?? []), ...rules.value.flatMap(r => r.plans ?? [])])]
   .sort((a, b) => (a === 'unknown' ? 1 : 0) - (b === 'unknown' ? 1 : 0) || commonPlans.indexOf(a) - commonPlans.indexOf(b) || a.localeCompare(b)))
 function planLabel(plan: string) {
-  return plan === 'unknown' ? '未知' : plan.toUpperCase()
+  if (plan === 'unknown')
+    return '未知'
+  if (plan === 'prolite' || plan === 'pro_lite' || plan === 'pro-lite')
+    return 'ProLite'
+  return plan.toUpperCase()
 }
 const kinds = [{ label: '插件新建分组', value: 'owned' }, { label: 'CPR 现有分组', value: 'existing' }]
 // 没配过时给一份建议，保存后才生效

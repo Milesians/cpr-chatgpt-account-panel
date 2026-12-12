@@ -169,6 +169,47 @@ fn auto_login_message(account: &AuthRuntimeAccount, event: &Notification) -> Str
     lines.join("\n")
 }
 
+fn auto_sign_out_message(account: &AuthRuntimeAccount, event: &Notification) -> String {
+    let success = event.kind == NoticeKind::AutoSignOutSucceeded;
+    let mut lines = vec![format!(
+        "CPR 账号探测 | 降智自动登出{}",
+        if success { "完成" } else { "失败" }
+    )];
+    lines.extend(account_lines(account));
+    if let Some(notice) = &event.auto_sign_out {
+        lines.push(format!(
+            "套餐：{}",
+            crate::probe::degraded_signout::plan_label(&notice.plan)
+        ));
+        lines.push(format!(
+            "触发原因：测票当前判定变为降智（{} → 降智，模型 {}）",
+            label(event.from),
+            one_line(&event.model, 100)
+        ));
+        if success {
+            let detail = if notice.signed_out == 0 {
+                "当前无在线设备可登出".to_owned()
+            } else if notice.cpr_voided {
+                format!("已登出 {} 台设备（CPR 令牌已同步失效）", notice.signed_out)
+            } else {
+                format!("已登出 {} 台设备", notice.signed_out)
+            };
+            lines.push(format!("结果：{detail}"));
+        } else if let Some(error) = &notice.error {
+            lines.push(format!("失败原因：{}", one_line(error, 300)));
+        }
+    }
+    lines.push(format!("时间：{}（北京时间）", beijing_time(event.at_ms)));
+    lines.push(if success {
+        "已仅执行登出所有设备，不会触发自动重登；请按需手动重新登录写回 CPR。".to_owned()
+    } else {
+        "本次降智周期不会再次自动尝试；请到账号详情的“登录与设备”检查。".to_owned()
+    });
+    lines.push(format!("账号 ID：{}", one_line(&account.account_id, 100)));
+    lines.push(format!("事件 ID：{}", one_line(&event.id, 100)));
+    lines.join("\n")
+}
+
 fn message(account: &AuthRuntimeAccount, event: &Notification) -> String {
     match event.kind {
         NoticeKind::Verdict => {}
@@ -177,6 +218,9 @@ fn message(account: &AuthRuntimeAccount, event: &Notification) -> String {
         }
         NoticeKind::AutoLoginSucceeded | NoticeKind::AutoLoginFailed => {
             return auto_login_message(account, event);
+        }
+        NoticeKind::AutoSignOutSucceeded | NoticeKind::AutoSignOutFailed => {
+            return auto_sign_out_message(account, event);
         }
     }
     let recovered = event.to == Level::Ok;

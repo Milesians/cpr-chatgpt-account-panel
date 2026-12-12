@@ -3,6 +3,7 @@
 pub mod bank_sync;
 pub mod codex;
 pub mod config;
+pub mod degraded_signout;
 pub mod fingerprint;
 pub mod groups;
 pub mod health;

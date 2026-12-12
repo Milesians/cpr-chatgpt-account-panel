@@ -119,10 +119,13 @@ async function executeSignOut(target: SignOutTarget) {
     working.value = false
     confirmOpen.value = false
   }
-  if (!cprVoided.value)
+  if (!cprVoided.value) {
     await load()
-  else
+  }
+  else {
     devices.value = null
+    emit('loginUpdated')
+  }
 }
 
 function signOutDevice(d: Device) {
