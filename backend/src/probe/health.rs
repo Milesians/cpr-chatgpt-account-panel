@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use crate::probe::store::{Status, Summary};
 use crate::probe::verdict::Level;
 
+/// 恢复/首次确认正常的连续测票次数要求
 pub const REQUIRED: u8 = 3;
+/// 异常（疑似或降智）的确认次数要求：单次即切换
+pub const ABNORMAL_REQUIRED: u8 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -73,28 +76,41 @@ impl Health {
             return None;
         }
         let level = level.unwrap();
-        if self
-            .candidate
-            .is_some_and(|c| c == level || (c.abnormal() && level.abnormal()))
-        {
-            self.candidate = Some(self.candidate.unwrap().max(level));
+        if level.abnormal() {
+            let _ = ABNORMAL_REQUIRED;
+            self.candidate = None;
+            self.streak = 0;
+            let next = if self.level.abnormal() {
+                self.level.max(level)
+            } else {
+                level
+            };
+            if next == self.level {
+                return None;
+            }
+            let previous = self.level;
+            self.level = next;
+            self.changed_ms = run.finished_ms;
+            return Some((previous, next));
+        }
+        if self.candidate == Some(Level::Ok) {
             self.streak += 1;
         } else {
-            self.candidate = Some(level);
+            self.candidate = Some(Level::Ok);
             self.streak = 1;
         }
         if self.streak < REQUIRED {
             return None;
         }
-        let next = self.candidate.take().unwrap();
+        self.candidate = None;
         self.streak = 0;
-        if next == self.level {
+        if self.level == Level::Ok {
             return None;
         }
         let previous = self.level;
-        self.level = next;
+        self.level = Level::Ok;
         self.changed_ms = run.finished_ms;
-        Some((previous, next))
+        Some((previous, Level::Ok))
     }
 }
 

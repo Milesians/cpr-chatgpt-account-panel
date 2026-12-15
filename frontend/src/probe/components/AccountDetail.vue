@@ -157,7 +157,7 @@ watch(() => props.refreshSeq, (seq) => {
         </div>
         <div v-else class="verdict-streak">
           <span class="text-z-xs text-z-text-tertiary">判定规则</span>
-          <span class="text-z-xs text-z-text-secondary">连续 3 次正常才恢复；连续 3 次疑似或降智才转异常（其中有降智就判降智）。只有正常和异常之间切换才发 TG 通知</span>
+          <span class="text-z-xs text-z-text-secondary">单次疑似或降智即转为异常（已是降智时不回退为疑似）；连续 3 次正常才恢复。只有正常和异常之间切换才发 TG 通知</span>
         </div>
         <div class="verdict-notes">
           <span v-if="health?.model" class="text-z-xs text-z-text-tertiary">按 {{ health.model }} 判定</span>

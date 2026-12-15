@@ -243,7 +243,7 @@ async function confirmSync() {
 <template>
   <div class="flex flex-col gap-4 text-z-sm">
     <p class="m-0 text-z-text-secondary">
-      按每个账号的<strong>测票当前判定</strong>（连续 3 次确认）和账号类型自动同步 CPR 分组与调度权重，Client Key 绑定对应分组或按权重分发流量即可优先调度正常账号。
+      按每个账号的<strong>测票当前判定</strong>（单次疑似/降智立即移出原分组并记录快照，连续 3 次恢复正常后自动退回异常组并还原原先的 CPR 分组与权重）和账号类型自动同步 CPR 分组与调度权重，Client Key 绑定对应分组或按权重分发流量即可优先调度正常账号。
     </p>
     <ZSwitch v-model="enabled" label="开启自动分组" :disabled="saving || loading || syncingNow" />
     <div v-if="loading && !view" class="text-z-text-tertiary">正在读取…</div>

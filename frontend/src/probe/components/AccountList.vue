@@ -374,7 +374,7 @@ function schedule(a: OverviewAccount) {
         </span>
         <span class="probe-account-meta">
           <span class="probe-verdict-pill" :data-state="stateOf(a)"><i class="probe-state-dot" :data-state="stateOf(a)" />{{ verdictText(a) }}</span>
-          <span v-if="pendingText(a)" class="pending-change" :title="`连续 3 次同类结果才改变当前判定，已 ${pendingChange(a)!.streak} 次`">{{ pendingText(a) }}</span>
+          <span v-if="pendingText(a)" class="pending-change" :title="`连续 3 次正常才确认恢复当前判定，已 ${pendingChange(a)!.streak} 次`">{{ pendingText(a) }}</span>
           <span v-if="a.supported && !a.enabled">已停用</span>
           <span v-else-if="a.supported && probeById.has(a.id)" class="text-z-text-tertiary">{{ lastProbe(a) ? `${lastProbe(a)}探测` : '还没探测' }} · {{ schedule(a) }}</span>
           <span v-if="loginStatus(a.id)?.autoLoginEnabled" class="meta-badge" title="已开启 401 / 令牌过期时自动重登一次">自动重登</span>
@@ -419,7 +419,7 @@ function schedule(a: OverviewAccount) {
     </article>
     <footer class="monitor-legend">
       <span v-for="s in (['ok', 'suspect', 'degraded', 'unknown', 'empty', 'running'] as const)" :key="s" class="inline-flex items-center gap-1.5"><i class="legend-cell" :data-state="s" />{{ stateLabel[s] }}</span>
-      <span class="probe-legend-note">账号状态是测票的当前判定（连续 3 次确认）· 时间条和正常率是每次的原始结果</span>
+      <span class="probe-legend-note">账号状态是测票的当前判定（单次判异常 · 连续 3 次正常恢复）· 时间条和正常率是每次的原始结果</span>
     </footer>
   </section>
 

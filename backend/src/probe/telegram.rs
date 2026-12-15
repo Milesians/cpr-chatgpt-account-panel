@@ -236,14 +236,11 @@ fn message(account: &AuthRuntimeAccount, event: &Notification) -> String {
     lines.push(format!("判定：{} → {}", label(event.from), label(event.to)));
     lines.push(format!("模型：{}", one_line(&event.model, 100)));
     lines.push(format!("时间：{}（北京时间）", beijing_time(event.at_ms)));
-    lines.push(format!(
-        "连续 3 次{}，已更新当前判定。",
-        if recovered {
-            "测票正常"
-        } else {
-            "测票降智或疑似"
-        }
-    ));
+    lines.push(if recovered {
+        "连续 3 次测票正常，已更新当前判定。".to_owned()
+    } else {
+        "本次测票判定为疑似或降智，已更新当前判定。".to_owned()
+    });
     lines.push(format!("账号 ID：{}", one_line(&account.account_id, 100)));
     lines.push(format!("事件 ID：{}", one_line(&event.id, 100)));
     lines.join("\n")

@@ -126,12 +126,6 @@ async fn telegram_recovery_regression_and_restart_preserve_raw_history() {
         1,
         "unchanged health must not notify"
     );
-    ticket_probe(&mut peer, &mut host, "suspect").await;
-    ticket_probe(&mut peer, &mut host, "degraded").await;
-    assert_eq!(
-        host.get("history", "acct_a/turnstate").unwrap()["health"]["level"],
-        "ok"
-    );
     host.public_http
         .push_back(telegram_reply(200, json!({"ok":true})));
     ticket_probe(&mut peer, &mut host, "suspect").await;
@@ -140,8 +134,19 @@ async fn telegram_recovery_regression_and_restart_preserve_raw_history() {
         host.seen_public_bodies[1]["text"]
             .as_str()
             .unwrap()
-            .contains("正常 → 降智")
+            .contains("正常 → 疑似")
     );
+    ticket_probe(&mut peer, &mut host, "degraded").await;
+    assert_eq!(
+        host.get("history", "acct_a/turnstate").unwrap()["health"]["level"],
+        "degraded"
+    );
+    assert_eq!(
+        host.seen_public_http.len(),
+        2,
+        "疑似 → 降智 stays abnormal and must not double-alert"
+    );
+    ticket_probe(&mut peer, &mut host, "suspect").await;
     let (_, overview) = peer
         .api("GET", "api/probe/overview", "hours=24", None, &mut host)
         .await;
@@ -167,26 +172,22 @@ async fn telegram_only_alerts_when_crossing_normal_and_abnormal() {
     let mut peer = Peer::start(telegram_config()).await;
     host.public_http
         .push_back(telegram_reply(200, json!({"ok":true})));
-    for _ in 0..3 {
-        ticket_probe(&mut peer, &mut host, "degraded").await;
-    }
+    ticket_probe(&mut peer, &mut host, "suspect").await;
     assert_eq!(host.seen_public_http.len(), 1);
     assert!(
         host.seen_public_bodies[0]["text"]
             .as_str()
             .unwrap()
-            .contains("正常 → 降智")
+            .contains("正常 → 疑似")
     );
-    for _ in 0..3 {
-        ticket_probe(&mut peer, &mut host, "suspect").await;
-    }
+    ticket_probe(&mut peer, &mut host, "degraded").await;
     let history = host.get("history", "acct_a/turnstate").unwrap();
-    assert_eq!(history["health"]["level"], "suspect");
+    assert_eq!(history["health"]["level"], "degraded");
     assert!(history.get("notifications").is_none());
     assert_eq!(
         host.seen_public_http.len(),
         1,
-        "降智 → 疑似 is still abnormal and must not notify"
+        "疑似 → 降智 is still abnormal and must not notify"
     );
     host.public_http
         .push_back(telegram_reply(200, json!({"ok":true})));
@@ -198,7 +199,7 @@ async fn telegram_only_alerts_when_crossing_normal_and_abnormal() {
         host.seen_public_bodies[1]["text"]
             .as_str()
             .unwrap()
-            .contains("疑似 → 正常")
+            .contains("降智 → 正常")
     );
 }
 

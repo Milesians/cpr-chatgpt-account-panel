@@ -16,23 +16,6 @@ fn test_config() -> Value {
     })
 }
 
-fn make_jwt(email: &str, account_id: &str, plan_type: &str) -> String {
-    let header = base64_url_encode(br#"{"alg":"RS256","typ":"JWT"}"#);
-    let claims = json!({
-        "sub": "auth0|user_abc",
-        "email": email,
-        "exp": 4_102_444_800_i64,
-        "https://api.openai.com/auth": {
-            "chatgpt_account_id": account_id,
-            "chatgpt_user_id": "user-abc",
-            "chatgpt_plan_type": plan_type,
-            "poid": "org-abc"
-        }
-    });
-    let payload = base64_url_encode(&serde_json::to_vec(&claims).unwrap());
-    format!("{header}.{payload}.{NEW_ACCESS_TOKEN_SIG}")
-}
-
 fn redirect(location: &str) -> HttpReply {
     HttpReply {
         status: 302,
@@ -157,7 +140,6 @@ async fn relogin_runs_through_the_bound_proxy_and_replaces_cpr_credentials() {
         }))
         .unwrap(),
     );
-    let new_jwt = make_jwt("acct_a@example.com", "chatgpt-acct_a", "plus");
 
     host.http.extend([
         // 1. GET /oauth/authorize -> 302 /log-in
@@ -210,14 +192,31 @@ async fn relogin_runs_through_the_bound_proxy_and_replaces_cpr_credentials() {
             .unwrap(),
         },
         // 9. POST /api/accounts/workspace/select -> 302 callback with __OAUTH_STATE__
-        redirect("http://localhost:1455/auth/callback?code=oauth_code_xyz&state=__OAUTH_STATE__"),
-        // 10. POST /oauth/token
-        ok(json!({
-            "access_token": new_jwt,
-            "refresh_token": NEW_REFRESH_TOKEN,
-            "id_token": ""
-        })),
+        redirect("http://127.0.0.1:1455/auth/callback?code=oauth_code_xyz&state=__OAUTH_STATE__"),
     ]);
+
+    // 预置失效旧 cookie，验证重登后会经过 CPR oauth/complete 并彻底清掉旧 cookie
+    host.saved_credentials.insert(
+        "acct_a".into(),
+        json!({
+            "name": "name-acct_a",
+            "authentication_kind": "oauth",
+            "material": {
+                "schema_version": 1,
+                "installation_id": "11111111-1111-4111-8111-111111111111",
+                "access_token": TOKEN,
+                "refresh_token": "secret-refresh-token",
+                "cookies": [{"name": "__Secure-next-auth.session-token", "value": "dead-cookie", "domain": "chatgpt.com", "path": "/", "host_only": false, "secure": true}],
+            },
+            "email": "acct_a@example.com",
+            "upstream_user_id": "user-a",
+            "upstream_account_id": "chatgpt-acct_a",
+            "plan_type": "plus",
+            "has_refresh_token": true,
+            "access_token_expires_at_ms": 4_102_444_800_000_i64,
+            "next_refresh_at_ms": null,
+        }),
+    );
 
     // 免输密码直接用已保存的凭据重新登录
     let (code, body) = peer
@@ -237,19 +236,29 @@ async fn relogin_runs_through_the_bound_proxy_and_replaces_cpr_credentials() {
     assert!(body["account"]["lastError"].is_null());
 
     // 证明 1：已有账号重登绝不调用 host.http.do；绑着启用的已保存代理时，全部出站请求按代理 ID
-    // 经 host.http.proxy 发出，不带账号和凭据版本，CPR 中途刷新令牌不会打断登录
+    // 经 host.http.proxy 发出，且授权与换码统一走 CPR oauth/start(accountId) + oauth/complete
     assert!(
         !host.calls.iter().any(|c| c.starts_with("host.http.do")),
         "unexpected direct http calls: {:?}",
         host.calls
     );
     assert!(!host.calls.iter().any(|c| c == "host.http.account"));
-    assert_eq!(host.seen_http.len(), 10);
+    assert_eq!(host.seen_http.len(), 9);
     for req in &host.seen_http {
         assert_eq!(req.proxy_id.as_deref(), Some("proxy-acct_a"));
         assert!(req.account_id.is_empty());
     }
-    assert_eq!(host.cpr_admin_calls, vec!["GET /api/admin/accounts/detail"]);
+    assert_eq!(
+        host.cpr_admin_calls,
+        vec![
+            "POST /api/admin/accounts/oauth/start",
+            "GET /api/admin/accounts/detail",
+            "POST /api/admin/accounts/oauth/complete",
+        ]
+    );
+    assert_eq!(host.cpr_oauth_starts.len(), 1);
+    assert_eq!(host.cpr_oauth_starts[0]["accountId"], "acct_a");
+    assert_eq!(host.cpr_oauth_completes.len(), 1);
     // 校验 Sentinel PoW 令牌头和 TOTP 6 位验证码请求体
     assert!(
         host.seen_http[3]
@@ -271,11 +280,18 @@ async fn relogin_runs_through_the_bound_proxy_and_replaces_cpr_credentials() {
     let ws_select_body: Value = serde_json::from_slice(&host.seen_http[8].body).unwrap();
     assert_eq!(ws_select_body["workspace_id"], "chatgpt-acct_a");
 
-    // 校验 host.auth.save Replace 写回了新令牌且版本号递增为 8
-    assert_eq!(host.accounts[0]["credential_revision"], 8);
+    // 校验 CPR 完成重授权并已清空失效旧 cookies（oauth/complete + clear_stale_cookies）
+    assert_eq!(host.accounts[0]["credential_revision"], 9);
     let saved_facts = host.saved_credentials.get("acct_a").unwrap();
-    assert_eq!(saved_facts["material"]["access_token"], new_jwt);
-    assert_eq!(saved_facts["material"]["refresh_token"], NEW_REFRESH_TOKEN);
+    assert_eq!(saved_facts["material"]["cookies"], json!([]));
+    assert_eq!(
+        saved_facts["material"]["access_token"],
+        "cpr-oauth-access-acct_a-8"
+    );
+    assert_eq!(
+        saved_facts["material"]["refresh_token"],
+        "cpr-oauth-refresh-acct_a-8"
+    );
     assert_eq!(saved_facts["material"]["schema_version"], 1);
 }
 
@@ -300,7 +316,6 @@ async fn email_otp_page_falls_back_to_password_login() {
         }))
         .unwrap(),
     );
-    let new_jwt = make_jwt("acct_a@example.com", "chatgpt-acct_a", "plus");
 
     host.http.extend([
         redirect("https://auth.openai.com/log-in"),
@@ -347,13 +362,8 @@ async fn email_otp_page_falls_back_to_password_login() {
             .unwrap(),
         },
         redirect(
-            "http://localhost:1455/auth/callback?code=otp_fallback_code&state=__OAUTH_STATE__",
+            "http://127.0.0.1:1455/auth/callback?code=otp_fallback_code&state=__OAUTH_STATE__",
         ),
-        ok(json!({
-            "access_token": new_jwt,
-            "refresh_token": NEW_REFRESH_TOKEN,
-            "id_token": ""
-        })),
     ]);
 
     let (code, body) = peer
@@ -374,7 +384,7 @@ async fn email_otp_page_falls_back_to_password_login() {
     assert_eq!(body["ok"], true);
 
     // 第 4 步应带着邮箱验证码页的 Referer 跳到密码页，而不是直接报 email_otp_required
-    assert_eq!(host.seen_http.len(), 9);
+    assert_eq!(host.seen_http.len(), 8);
     assert_eq!(host.seen_http[4].method, "GET");
     assert_eq!(
         host.seen_http[4].url,
@@ -493,19 +503,11 @@ async fn cloudflare_challenge_triggers_browser_challenge_and_manual_oauth_comple
         .await;
     assert_eq!(code, 200, "{start_body}");
     let auth_url = start_body["authorizeUrl"].as_str().unwrap();
-    let (_, query_str) = auth_url.split_once('?').unwrap();
-    let q = cpr_chatgpt_account_panel::api::parse_query(query_str);
-    let state = q.get("state").unwrap();
-
-    let new_jwt = make_jwt("acct_a@example.com", "chatgpt-acct_a", "plus");
-    host.http.push_back(ok(json!({
-        "access_token": new_jwt,
-        "refresh_token": NEW_REFRESH_TOKEN,
-        "id_token": ""
-    })));
+    let state = cpr_chatgpt_account_panel::login::oauth::authorize_params(auth_url).state;
+    assert!(!state.is_empty());
 
     let callback_url =
-        format!("http://localhost:1455/auth/callback?code=manual_code_777&state={state}");
+        format!("http://127.0.0.1:1455/auth/callback?code=manual_code_777&state={state}");
     let (code, complete_body) = peer
         .api(
             "POST",
@@ -996,11 +998,6 @@ fn successful_oauth_replies(host: &mut FakeHost, account_id: &str) {
         }))
         .unwrap(),
     );
-    let new_jwt = make_jwt(
-        &format!("{account_id}@example.com"),
-        &format!("chatgpt-{account_id}"),
-        "plus",
-    );
     host.http.extend([
         redirect("https://auth.openai.com/log-in"),
         HttpReply {
@@ -1043,12 +1040,7 @@ fn successful_oauth_replies(host: &mut FakeHost, account_id: &str) {
             }))
             .unwrap(),
         },
-        redirect("http://localhost:1455/auth/callback?code=auto_code&state=__OAUTH_STATE__"),
-        ok(json!({
-            "access_token": new_jwt,
-            "refresh_token": NEW_REFRESH_TOKEN,
-            "id_token": ""
-        })),
+        redirect("http://127.0.0.1:1455/auth/callback?code=auto_code&state=__OAUTH_STATE__"),
     ]);
 }
 
@@ -1090,14 +1082,42 @@ async fn auto_relogin_runs_once_when_the_token_expires_and_pushes_the_result() {
     );
     host.accounts[0]["access_token_expires_at_ms"] =
         json!(cpr_chatgpt_account_panel::clock::now_ms() - 1);
+    host.saved_credentials.insert(
+        "acct_a".into(),
+        json!({
+            "name": "name-acct_a",
+            "authentication_kind": "oauth",
+            "material": {
+                "schema_version": 1,
+                "installation_id": "11111111-1111-4111-8111-111111111111",
+                "access_token": TOKEN,
+                "refresh_token": "secret-refresh-token",
+                "cookies": [{"name": "__Secure-next-auth.session-token", "value": "expired-session", "domain": "chatgpt.com", "path": "/", "host_only": false, "secure": true}],
+            },
+            "email": "acct_a@example.com",
+            "upstream_user_id": "user-a",
+            "upstream_account_id": "chatgpt-acct_a",
+            "plan_type": "plus",
+            "has_refresh_token": true,
+            "access_token_expires_at_ms": cpr_chatgpt_account_panel::clock::now_ms() - 1,
+            "next_refresh_at_ms": null,
+        }),
+    );
     successful_oauth_replies(&mut host, "acct_a");
     host.http
         .push_back(ok(json!({"ok": true, "result": {"message_id": 1}})));
 
     peer.reconcile(&mut host).await;
 
-    assert_eq!(host.accounts[0]["credential_revision"], 8);
+    assert_eq!(host.accounts[0]["credential_revision"], 9);
     assert_eq!(host.accounts[0]["credential_state"], "ready");
+    assert_eq!(host.cpr_oauth_starts.len(), 1);
+    assert_eq!(host.cpr_oauth_starts[0]["accountId"], "acct_a");
+    assert_eq!(host.cpr_oauth_completes.len(), 1);
+    assert_eq!(
+        host.saved_credentials["acct_a"]["material"]["cookies"],
+        json!([])
+    );
     let login_record = host.get("login", "acct_a").unwrap();
     assert_eq!(login_record["autoLoginEnabled"], true);
     assert_eq!(login_record["autoLoginLast"]["success"], true);
@@ -1729,12 +1749,7 @@ async fn import_replace_existing_preserves_groups_and_existing_auto_login() {
         ok(json!({"token": "t1", "proofofwork": {"required": false}})),
         ok(json!({"page": {"type": "password"}})),
         ok(json!({"token": "t2", "proofofwork": {"required": false}})),
-        redirect("http://localhost:1455/auth/callback?code=c1&state=__OAUTH_STATE__"),
-        ok(json!({
-            "access_token": make_jwt("acct_a@example.com", "chatgpt-acct_a", "plus"),
-            "refresh_token": NEW_REFRESH_TOKEN,
-            "id_token": ""
-        })),
+        redirect("http://127.0.0.1:1455/auth/callback?code=c1&state=__OAUTH_STATE__"),
     ]);
     let (code, body) = peer
         .api(
@@ -1778,12 +1793,7 @@ async fn import_replace_existing_preserves_groups_and_existing_auto_login() {
         ok(json!({"token": "t1", "proofofwork": {"required": false}})),
         ok(json!({"page": {"type": "password"}})),
         ok(json!({"token": "t2", "proofofwork": {"required": false}})),
-        redirect("http://localhost:1455/auth/callback?code=c2&state=__OAUTH_STATE__"),
-        ok(json!({
-            "access_token": make_jwt("acct_a@example.com", "chatgpt-acct_a", "plus"),
-            "refresh_token": NEW_REFRESH_TOKEN,
-            "id_token": ""
-        })),
+        redirect("http://127.0.0.1:1455/auth/callback?code=c2&state=__OAUTH_STATE__"),
     ]);
     let (code, body) = peer
         .api(

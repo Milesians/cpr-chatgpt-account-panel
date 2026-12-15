@@ -101,7 +101,7 @@ pub struct FakeHost {
     pub cpr_next_plan_type: Option<String>,
     /// 下一次 `host.http.proxy` 之前把这个代理停用（模拟核对之后、发请求之前被管理员停用）
     pub disable_proxy_before_http: Option<String>,
-    cpr_pending_flows: HashMap<String, (String, Option<String>, String)>,
+    cpr_pending_flows: HashMap<String, (Option<String>, String, Option<String>, String)>,
     streams: HashMap<String, Vec<u8>>,
     next_version: u64,
 }
@@ -266,29 +266,49 @@ impl FakeHost {
                 let body: Value = serde_json::from_slice(payload).unwrap();
                 self.cpr_oauth_starts.push(body.clone());
                 assert_eq!(body["provider"], "openai");
-                assert!(
-                    body.get("accountId").is_none(),
-                    "oauth/start for new import must not send accountId: {body}"
-                );
                 let name = body["name"].as_str().unwrap().to_owned();
-                let proxy_id = body["outboundProxyId"]
-                    .as_str()
-                    .expect("explicit import egress");
-                let proxy_id = (!proxy_id.is_empty()).then(|| proxy_id.to_owned());
+                assert!(
+                    !name.trim().is_empty(),
+                    "oauth/start name must not be empty: {body}"
+                );
+                let target_account_id = body
+                    .get("accountId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let proxy_id = if let Some(ref acct_id) = target_account_id {
+                    if !self
+                        .accounts
+                        .iter()
+                        .any(|a| a["account_id"] == acct_id.as_str())
+                    {
+                        return (
+                            404,
+                            json!({"code": 404, "message": "账号不存在", "data": null}),
+                        );
+                    }
+                    self.cpr_account_proxies
+                        .get(acct_id)
+                        .cloned()
+                        .unwrap_or(None)
+                } else {
+                    let proxy_id = body["outboundProxyId"]
+                        .as_str()
+                        .expect("explicit import egress");
+                    (!proxy_id.is_empty()).then(|| proxy_id.to_owned())
+                };
                 let idx = self.cpr_oauth_starts.len();
                 let flow_id = format!("flow_{idx}");
                 let state = format!("cpr_oauth_state_{idx}");
                 self.last_oauth_state.clone_from(&state);
-                // 和 CPR 3.43 一样：外层是桌面登录入口，redirect_uri（127.0.0.1）和 state 在内层 authorize_url 里
                 let inner = format!(
-                    "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&code_challenge=ch_{idx}&code_challenge_method=S256&state={state}&scope=openid+profile+email+offline_access&codex_cli_simplified_flow=true"
+                    "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&code_challenge=ch_{idx}&code_challenge_method=S256&state={state}&scope=openid+profile+email+offline_access+api.connectors.read+api.connectors.invoke&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=Codex+Desktop"
                 );
                 let auth_url = format!(
                     "https://chatgpt.com/codex/desktop-auth?authorize_url={}&codex_streamlined_login=true&no_universal_links=1",
                     url_encode(&inner)
                 );
                 self.cpr_pending_flows
-                    .insert(flow_id.clone(), (name, proxy_id, state));
+                    .insert(flow_id.clone(), (target_account_id, name, proxy_id, state));
                 ok(json!({
                     "flowId": flow_id,
                     "authorizationUrl": auth_url,
@@ -301,7 +321,7 @@ impl FakeHost {
                 assert_eq!(body["provider"], "openai");
                 let flow_id = body["flowId"].as_str().unwrap();
                 let callback_url = body["callbackUrl"].as_str().unwrap();
-                let (email, proxy_id, expected_state) = self
+                let (target_account_id, email, proxy_id, expected_state) = self
                     .cpr_pending_flows
                     .remove(flow_id)
                     .expect("unknown or already completed flowId");
@@ -313,6 +333,58 @@ impl FakeHost {
                     callback_url.contains("code="),
                     "callbackUrl {callback_url} did not contain code"
                 );
+                if let Some(id) = target_account_id {
+                    let plan_type = self.cpr_next_plan_type.clone();
+                    let acct = self
+                        .accounts
+                        .iter_mut()
+                        .find(|a| a["account_id"] == id.as_str())
+                        .expect("reauthorized account missing");
+                    let next_rev = acct["credential_revision"].as_u64().unwrap() + 1;
+                    acct["credential_revision"] = json!(next_rev);
+                    acct["credential_state"] = json!("ready");
+                    acct["has_refresh_token"] = json!(true);
+                    acct["access_token_expires_at_ms"] = json!(4_102_444_800_000_i64);
+                    if let Some(ref p) = plan_type {
+                        acct["plan_type"] = json!(p);
+                    }
+                    let acct_snap = acct.clone();
+                    let existing_creds = self.saved_credentials.get(&id).cloned().unwrap_or_else(|| {
+                        json!({
+                            "name": acct_snap["name"],
+                            "authentication_kind": "oauth",
+                            "material": {
+                                "schema_version": 1,
+                                "installation_id": "11111111-1111-4111-8111-111111111111",
+                                "access_token": TOKEN,
+                                "refresh_token": "secret-refresh-token",
+                            },
+                            "email": acct_snap["email"],
+                            "upstream_user_id": acct_snap["upstream_user_id"],
+                            "upstream_account_id": acct_snap["upstream_account_id"],
+                            "plan_type": acct_snap["plan_type"],
+                            "has_refresh_token": true,
+                            "access_token_expires_at_ms": acct_snap["access_token_expires_at_ms"],
+                            "next_refresh_at_ms": null,
+                        })
+                    });
+                    let mut updated = existing_creds;
+                    updated["material"]["schema_version"] = json!(1);
+                    updated["material"]["access_token"] =
+                        json!(format!("cpr-oauth-access-{id}-{next_rev}"));
+                    updated["material"]["refresh_token"] =
+                        json!(format!("cpr-oauth-refresh-{id}-{next_rev}"));
+                    updated["material"]["id_token"] =
+                        json!(format!("cpr-oauth-id-{id}-{next_rev}"));
+                    updated["material"]["oauth_scope"] = json!(
+                        "openid profile email offline_access api.connectors.read api.connectors.invoke"
+                    );
+                    updated["material"]["oauth_client_id"] = json!("app_EMoamEEZ73f0CkXaXp7hrann");
+                    updated["has_refresh_token"] = json!(true);
+                    updated["access_token_expires_at_ms"] = json!(4_102_444_800_000_i64);
+                    self.saved_credentials.insert(id.clone(), updated);
+                    return ok(json!({ "accountId": id }));
+                }
                 let id = format!("acct_created_{}", self.accounts.len() + 1);
                 let plan_type = self
                     .cpr_next_plan_type
@@ -518,7 +590,12 @@ impl FakeHost {
                 let facts = self.saved_credentials.get(id).cloned().unwrap_or_else(|| {
                     json!({
                         "name": a["name"], "authentication_kind": "oauth",
-                        "material": {"access_token": TOKEN, "refresh_token": "secret-refresh-token"},
+                        "material": {
+                            "schema_version": 1,
+                            "installation_id": "11111111-1111-4111-8111-111111111111",
+                            "access_token": TOKEN,
+                            "refresh_token": "secret-refresh-token"
+                        },
                         "email": a["email"], "upstream_user_id": null, "upstream_account_id": a["upstream_account_id"],
                         "plan_type": a["plan_type"], "has_refresh_token": true,
                         "access_token_expires_at_ms": a["access_token_expires_at_ms"], "next_refresh_at_ms": null,

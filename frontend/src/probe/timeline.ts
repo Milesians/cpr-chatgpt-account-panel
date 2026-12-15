@@ -153,7 +153,7 @@ export function probeInterval(account: Pick<OverviewAccount, 'schedule'>, minInt
 }
 
 /**
- * 账号的当前状态：优先测票的当前判定（连续 3 次确认，和所选时间范围无关）；
+ * 账号的当前状态：优先测票的当前判定（异常单次确认即生效，恢复需连续 3 次确认，和所选时间范围无关）；
  * 没有测票结果时用最近一次 ModelTrace。
  */
 export function accountState(account: OverviewAccount): CellState {
@@ -200,7 +200,7 @@ export function blockedLabel(code: string): string {
   }
 }
 
-/** 判定正在变化：候选判定和当前不同，已连续确认了几次（满 3 次改变当前判定） */
+/** 判定正在变化：候选判定和当前不同，已连续确认了几次（恢复需满 3 次） */
 export function pendingChange(account: OverviewAccount): { to: Level, streak: number } | null {
   const h = account.health
   if (!h?.candidate || !h.streak || h.candidate === h.level)

@@ -34,9 +34,8 @@ use crate::config::Config;
 use crate::host;
 
 use self::oauth::{
-    Choice, Egress, LoginError, LoginInput, Tokens, authorize_params, authorize_url,
-    exchange_authorization_code, login_and_exchange_with_progress, login_with_authorize_url,
-    new_pkce, normalize_redirect_url, parse_callback_url,
+    Choice, Egress, LoginError, LoginInput, authorize_params, login_with_authorize_url,
+    login_with_authorize_url_with_progress, normalize_redirect_url, parse_callback_url,
 };
 use self::paste::{account_kind, is_valid_email, normalize_kind, parse_paste_lines};
 use self::sentinel::{Identity, ensure_identity, is_uuid_v4};
@@ -89,11 +88,10 @@ impl Drop for ProgressGuard<'_> {
 
 #[derive(Debug, Clone)]
 struct PendingOAuth {
-    flow_id: Option<String>,
+    flow_id: String,
     state: String,
-    verifier: String,
     authorize_url: String,
-    /// 回调地址：插件自己生成的链接用配置值，CPR 生成的链接用它里面的 `redirect_uri`
+    /// CPR 生成的桌面登录链接里的 `redirect_uri`
     redirect_url: String,
     email: String,
     kind: String,
@@ -781,6 +779,19 @@ async fn handle_run_login(
     let progress_guard = login.begin_progress(account_id, "prepare", "读取账号出口");
     let progress_token = progress_guard.token;
 
+    let admin = Admin::new(host);
+    ensure_valid_installation_id(host, &acct, &identity).await?;
+    let start_name = if !acct.name.trim().is_empty() {
+        acct.name.trim().to_owned()
+    } else {
+        email.clone()
+    };
+    login.update_progress(account_id, progress_token, "authorize", "请求 CPR 授权链接");
+    let oauth_start = admin
+        .oauth_start_for_account(account_id, &start_name)
+        .await
+        .map_err(|msg| ApiError::new(502, "admin_error", msg))?;
+
     let egress = relogin_egress(host, &acct).await;
     let input = LoginInput {
         email: email.clone(),
@@ -797,7 +808,15 @@ async fn handle_run_login(
         login.update_progress(account_id, progress_token, stage, label);
     };
 
-    match login_and_exchange_with_progress(host, &egress, &input, Some(&report)).await {
+    match login_with_authorize_url_with_progress(
+        host,
+        &egress,
+        &input,
+        &oauth_start.authorization_url,
+        Some(&report),
+    )
+    .await
+    {
         Err(err) => {
             let now = now_ms();
             rec.last_error = Some(StoredLoginError {
@@ -822,10 +841,35 @@ async fn handle_run_login(
             Err(login_error_to_api(&err))
         }
         Ok(out) => {
-            login.update_progress(account_id, progress_token, "save", "写回 CPR 凭据");
-            rec.identity = out.identity;
-            save_replaced_credential(host, &acct, &out.tokens, &rec.identity).await?;
+            login.update_progress(
+                account_id,
+                progress_token,
+                "exchange",
+                "提交 CPR 换取并写回凭据",
+            );
+            let completed = admin
+                .oauth_complete(&oauth_start.flow_id, &out.callback_url)
+                .await
+                .map_err(|msg| ApiError::new(502, "admin_error", msg))?;
+            if completed.account_id != account_id {
+                return Err(ApiError::new(
+                    409,
+                    "identity_mismatch",
+                    "CPR 完成重授权返回的账号与目标账号不一致",
+                ));
+            }
+            login.update_progress(account_id, progress_token, "save", "清理旧会话并更新状态");
+            clear_stale_cookies(host, &acct).await?;
+
+            let refreshed_acct = host::account(host, account_id).await.unwrap_or(acct);
+            let plan_type = refreshed_acct
+                .plan_type
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             let now = now_ms();
+            rec.identity = out.identity;
             rec.last_login_at_ms = Some(now);
             rec.last_error = None;
             rec.auto_login_sign_out = None;
@@ -837,8 +881,8 @@ async fn handle_run_login(
                 }
                 rec.auto_login_enabled = enabled;
             }
-            if !out.tokens.identity.plan_type.is_empty() {
-                rec.kind = account_kind(Some(&out.tokens.identity.plan_type)).to_owned();
+            if !plan_type.is_empty() {
+                rec.kind = account_kind(Some(&plan_type)).to_owned();
             }
             save_record(host, account_id, &rec).await?;
             let _ = login.take_pending_oauth(account_id, now);
@@ -848,18 +892,17 @@ async fn handle_run_login(
                 LogLevel::Info,
                 json!({
                     "account_id": account_id,
-                    "plan_type": out.tokens.identity.plan_type,
+                    "plan_type": plan_type,
                 }),
             )
             .await;
-            let refreshed_acct = host::account(host, account_id).await.unwrap_or(acct);
             let status = build_account_status(login, &refreshed_acct, &rec, now);
             drop(progress_guard);
             Ok(json!({
                 "ok": true,
                 "account": status,
-                "planType": out.tokens.identity.plan_type,
-                "expiresAtMs": out.tokens.identity.expires_at_ms,
+                "planType": plan_type,
+                "expiresAtMs": refreshed_acct.access_token_expires_at_ms.unwrap_or(0),
             }))
         }
     }
@@ -910,18 +953,35 @@ async fn handle_oauth_start(
                 .to_ascii_lowercase()
         };
         let kind = account_kind(acct.plan_type.as_deref()).to_owned();
-        let (state, verifier, challenge) = new_pkce().map_err(|e| login_error_to_api(&e))?;
-        let auth_url = authorize_url(&login.redirect_url, &state, &challenge);
+        let rec = load_record(host, account_id).await?.0;
+        let (identity, _, _) = ensure_identity(&rec.identity);
+        ensure_valid_installation_id(host, &acct, &identity).await?;
+        let start_name = if !acct.name.trim().is_empty() {
+            acct.name.trim().to_owned()
+        } else if !email.is_empty() {
+            email.clone()
+        } else {
+            "openai-account".to_owned()
+        };
+        let admin = Admin::new(host);
+        let start = admin
+            .oauth_start_for_account(account_id, &start_name)
+            .await
+            .map_err(|msg| ApiError::new(502, "admin_error", msg))?;
+        let params = authorize_params(&start.authorization_url);
+        let state = params.state;
+        let redirect_url = params
+            .redirect_uri
+            .unwrap_or_else(|| login.redirect_url.clone());
         let expires_at_ms = now + OAUTH_SESSION_TTL_MS;
 
         login.set_pending_oauth(
             account_id.to_owned(),
             PendingOAuth {
-                flow_id: None,
+                flow_id: start.flow_id,
                 state,
-                verifier,
-                authorize_url: auth_url.clone(),
-                redirect_url: login.redirect_url.clone(),
+                authorize_url: start.authorization_url.clone(),
+                redirect_url: redirect_url.clone(),
                 email,
                 kind,
                 group_ids: Vec::new(),
@@ -932,8 +992,8 @@ async fn handle_oauth_start(
         );
 
         return Ok(json!({
-            "authorizeUrl": auth_url,
-            "redirectUrl": login.redirect_url,
+            "authorizeUrl": start.authorization_url,
+            "redirectUrl": redirect_url,
             "expiresAtMs": expires_at_ms,
         }));
     }
@@ -965,9 +1025,8 @@ async fn handle_oauth_start(
     login.set_pending_oauth(
         import_session_key(&email, &kind),
         PendingOAuth {
-            flow_id: Some(start.flow_id),
+            flow_id: start.flow_id,
             state,
-            verifier: String::new(),
             authorize_url: start.authorization_url.clone(),
             redirect_url: redirect_url.clone(),
             email,
@@ -1022,7 +1081,7 @@ async fn handle_oauth_complete(
         ));
     };
 
-    let (callback_url, code) =
+    let (callback_url, _code) =
         parse_callback_url(&req.callback_url, &pending.redirect_url, &pending.state)
             .map_err(|e| login_error_to_api(&e))?;
 
@@ -1043,38 +1102,41 @@ async fn handle_oauth_complete(
                 "账号在 CPR 里已停用，停用的账号不能经它的代理发请求",
             ));
         }
-        let mut rec = load_record(host, account_id).await?.0;
-        let (identity, profile, _) = ensure_identity(&rec.identity);
-        rec.identity = identity;
-        let egress = relogin_egress(host, &acct).await;
-        let expected_email = if !pending.email.is_empty() {
-            pending.email.as_str()
-        } else {
-            acct.email.as_deref().unwrap_or_default()
-        };
-        let tokens = exchange_authorization_code(
-            host,
-            &egress,
-            &login.redirect_url,
-            &code,
-            &pending.verifier,
-            expected_email,
-            &profile,
-        )
-        .await
-        .map_err(|e| login_error_to_api(&e))?;
+        let admin = Admin::new(host);
+        let completed = admin
+            .oauth_complete(&pending.flow_id, &callback_url)
+            .await
+            .map_err(|msg| ApiError::new(502, "admin_error", msg))?;
+        if completed.account_id != account_id {
+            return Err(ApiError::new(
+                409,
+                "identity_mismatch",
+                "CPR 完成重授权返回的账号与目标账号不一致",
+            ));
+        }
+        clear_stale_cookies(host, &acct).await?;
 
-        save_replaced_credential(host, &acct, &tokens, &rec.identity).await?;
+        let refreshed = host::account(host, account_id).await.unwrap_or(acct);
+        let mut rec = load_record(host, account_id).await?.0;
+        let (identity, _, _) = ensure_identity(&rec.identity);
+        rec.identity = identity;
         rec.last_login_at_ms = Some(now);
         rec.last_error = None;
         rec.auto_login_sign_out = None;
         rec.auto_login_signal = None;
-        if rec.email.is_empty() && !tokens.identity.email.is_empty() {
-            rec.email.clone_from(&tokens.identity.email);
+        if rec.email.is_empty()
+            && let Some(ref email) = refreshed.email
+            && !email.trim().is_empty()
+        {
+            rec.email = email.trim().to_ascii_lowercase();
+        }
+        if let Some(ref plan) = refreshed.plan_type
+            && !plan.trim().is_empty()
+        {
+            rec.kind = account_kind(Some(plan)).to_owned();
         }
         save_record(host, account_id, &rec).await?;
         let _ = login.take_pending_oauth(&session_key, now);
-        let refreshed = host::account(host, account_id).await.unwrap_or(acct);
         let status = build_account_status(login, &refreshed, &rec, now);
         return Ok(json!({
             "ok": true,
@@ -1083,13 +1145,7 @@ async fn handle_oauth_complete(
         }));
     }
 
-    let Some(ref flow_id) = pending.flow_id else {
-        return Err(ApiError::new(
-            400,
-            "oauth_session_expired",
-            "导入会话缺少 CPR OAuth flowId，请重新生成授权链接",
-        ));
-    };
+    let flow_id = &pending.flow_id;
     let submitted_totp = if req.totp.trim().is_empty() {
         None
     } else {
@@ -1608,75 +1664,44 @@ async fn relogin_egress(host: &HostClient, acct: &AuthRuntimeAccount) -> Egress 
     }
 }
 
-async fn save_replaced_credential(
+async fn patch_credential_material(
     host: &HostClient,
     acct: &AuthRuntimeAccount,
-    tokens: &Tokens,
-    identity: &Identity,
-) -> Result<AuthSaveResult, ApiError> {
+    mut patch: impl FnMut(&mut serde_json::Map<String, Value>) -> bool,
+) -> Result<Option<AuthSaveResult>, ApiError> {
     for attempt in 0..2 {
         let current = host::credential(host, &acct.account_id).await?;
         let mut material = current.facts.material;
-        material.insert("schema_version".into(), json!(1));
-        let has_valid_install_id = material
-            .get("installation_id")
-            .and_then(Value::as_str)
-            .is_some_and(is_uuid_v4);
-        if !has_valid_install_id {
-            material.insert("installation_id".into(), json!(identity.device_id));
+        if !patch(&mut material) {
+            return Ok(None);
         }
-        material.insert("access_token".into(), json!(tokens.access_token));
-        material.insert("refresh_token".into(), json!(tokens.refresh_token));
-        material.insert("id_token".into(), json!(tokens.id_token));
-        if !tokens.identity.subject.is_empty() || tokens.identity.poid.is_some() {
-            material.insert(
-                "principal".into(),
-                json!({
-                    "oauth_subject": tokens.identity.subject,
-                    "poid": tokens.identity.poid,
-                }),
-            );
-        }
-
         let name = if !current.facts.name.trim().is_empty() {
             current.facts.name
         } else if !acct.name.trim().is_empty() {
             acct.name.clone()
         } else {
-            tokens.identity.email.clone()
+            acct.email
+                .clone()
+                .unwrap_or_else(|| "openai-account".to_owned())
         };
-        let email = if !tokens.identity.email.is_empty() {
-            Some(tokens.identity.email.clone())
-        } else {
-            current.facts.email.or_else(|| acct.email.clone())
-        };
-        let upstream_user_id = if !tokens.identity.user_id.is_empty() {
-            Some(tokens.identity.user_id.clone())
-        } else {
-            current
-                .facts
-                .upstream_user_id
-                .or_else(|| acct.upstream_user_id.clone())
-        };
-        let plan_type = if !tokens.identity.plan_type.is_empty() {
-            Some(tokens.identity.plan_type.clone())
-        } else {
-            current.facts.plan_type.or_else(|| acct.plan_type.clone())
-        };
-
         let facts = CredentialFacts {
             name: truncate_name(&name, "openai-account"),
-            authentication_kind: "oauth".to_owned(),
+            authentication_kind: current.facts.authentication_kind,
             material,
-            email,
-            upstream_user_id,
-            upstream_account_id: Some(tokens.identity.account_id.clone()),
-            plan_type,
-            has_refresh_token: !tokens.refresh_token.is_empty(),
-            access_token_expires_at_ms: Some(tokens.identity.expires_at_ms),
-            next_refresh_at_ms: None,
+            email: current.facts.email.or_else(|| acct.email.clone()),
+            upstream_user_id: current
+                .facts
+                .upstream_user_id
+                .or_else(|| acct.upstream_user_id.clone()),
+            upstream_account_id: current
+                .facts
+                .upstream_account_id
+                .or_else(|| acct.upstream_account_id.clone()),
+            plan_type: current.facts.plan_type.or_else(|| acct.plan_type.clone()),
+            has_refresh_token: current.facts.has_refresh_token,
+            access_token_expires_at_ms: current.facts.access_token_expires_at_ms,
+            next_refresh_at_ms: current.facts.next_refresh_at_ms,
         };
-
         match host::auth_save(
             host,
             &AuthSaveRequest::Replace {
@@ -1687,7 +1712,7 @@ async fn save_replaced_credential(
         )
         .await
         {
-            Ok(saved) => return Ok(saved),
+            Ok(saved) => return Ok(Some(saved)),
             Err(e) if e.code == ErrorCode::Conflict && attempt == 0 => continue,
             Err(e) => return Err(ApiError::from(e)),
         }
@@ -1697,6 +1722,43 @@ async fn save_replaced_credential(
         "conflict",
         "账号凭据版本冲突，请稍后重试",
     ))
+}
+
+async fn ensure_valid_installation_id(
+    host: &HostClient,
+    acct: &AuthRuntimeAccount,
+    identity: &Identity,
+) -> Result<(), ApiError> {
+    patch_credential_material(host, acct, |material| {
+        let valid = material
+            .get("installation_id")
+            .and_then(Value::as_str)
+            .is_some_and(is_uuid_v4);
+        if valid {
+            return false;
+        }
+        material.insert("schema_version".into(), json!(1));
+        material.insert("installation_id".into(), json!(identity.device_id));
+        material.insert("cookies".into(), json!([]));
+        true
+    })
+    .await?;
+    Ok(())
+}
+
+async fn clear_stale_cookies(host: &HostClient, acct: &AuthRuntimeAccount) -> Result<(), ApiError> {
+    patch_credential_material(host, acct, |material| {
+        let has_cookies = material
+            .get("cookies")
+            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty));
+        if !has_cookies {
+            return false;
+        }
+        material.insert("cookies".into(), json!([]));
+        true
+    })
+    .await?;
+    Ok(())
 }
 
 fn truncate_name(raw: &str, fallback: &str) -> String {

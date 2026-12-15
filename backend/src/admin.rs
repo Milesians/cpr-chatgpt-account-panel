@@ -409,6 +409,28 @@ impl<'a> Admin<'a> {
         .await
     }
 
+    /// 针对已有 OpenAI 账号发起 CPR 重新授权，由 CPR 构造官方 Codex OAuth 授权地址
+    ///
+    /// # Errors
+    /// 管理接口失败时返回原因
+    pub async fn oauth_start_for_account(
+        &self,
+        account_id: &str,
+        name: &str,
+    ) -> Result<OAuthStartData, String> {
+        self.call(
+            "POST",
+            OAUTH_START,
+            "",
+            Some(json!({
+                "provider": "openai",
+                "name": name,
+                "accountId": account_id,
+            })),
+        )
+        .await
+    }
+
     /// 提交回调链接，由 CPR 自己用已绑定的代理完成换码并建好账号
     ///
     /// # Errors

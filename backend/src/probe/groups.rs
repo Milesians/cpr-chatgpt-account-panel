@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::admin::{AccountAdminMeta, AccountGroupRef, Admin};
 use crate::clock::now_ms;
 use crate::probe::runner::{Runner, supported};
-use crate::probe::store;
+use crate::probe::store::{self, PreviousGroupSnapshot};
 use crate::probe::verdict::{Level, one_line};
 
 pub const MAX_RULES: usize = 8;
@@ -458,6 +458,88 @@ fn host_message(error: &PluginFault) -> String {
     }
 }
 
+/// 账号在一次自动分组同步中的处理模式
+#[derive(Debug, Clone)]
+enum GroupActionMode {
+    /// 异常/降智隔离：移出其他全部分组，只保留命中当前异常判定的规则分组，并记录原分组快照
+    Isolate,
+    /// 从异常恢复到正常：退回不再命中的异常组并还原隔离前记录的 CPR 分组与权重快照
+    Restore(PreviousGroupSnapshot),
+    /// 普通变化：只按规则增删，保留原有非规则手动分组
+    Normal,
+}
+
+fn decide_mode(
+    rules: &[GroupRule],
+    level: Level,
+    plan: &str,
+    existing_previous: Option<&PreviousGroupSnapshot>,
+) -> GroupActionMode {
+    if level == Level::Ok {
+        if let Some(snap) = existing_previous {
+            return GroupActionMode::Restore(snap.clone());
+        }
+        return GroupActionMode::Normal;
+    }
+    if level.abnormal() && rules.iter().any(|r| r.admits(Some(&level), Some(plan))) {
+        return GroupActionMode::Isolate;
+    }
+    GroupActionMode::Normal
+}
+
+fn needs_snapshot_capture(
+    rules: &[GroupRule],
+    from: Option<(Level, &str)>,
+    to: (Level, &str),
+    mode: &GroupActionMode,
+    existing_previous: Option<&PreviousGroupSnapshot>,
+) -> bool {
+    if existing_previous.is_some() {
+        return false;
+    }
+    if matches!(mode, GroupActionMode::Isolate) {
+        return true;
+    }
+    // 从正常进入异常时即便暂未命中异常规则（例如只配了 degraded 规则但先变为 suspect），
+    // 若离开正常会导致原正常规则组被移出，也需在改动前先记录快照。
+    to.0.abnormal()
+        && from.is_some_and(|(fl, fp)| {
+            !fl.abnormal() && rules.iter().any(|r| r.admits(Some(&fl), Some(fp)))
+        })
+}
+
+fn capture_previous_snapshot(
+    acct_meta: &AccountAdminMeta,
+    rules: &[GroupRule],
+    from: Option<(Level, &str)>,
+) -> PreviousGroupSnapshot {
+    let mut group_ids: Vec<String> = acct_meta.groups.iter().map(|g| g.id.clone()).collect();
+    group_ids.sort();
+    group_ids.dedup();
+    let weight_rule_id = from
+        .and_then(|(fl, fp)| winning_weight_rule(rules, &fl, fp))
+        .map(|(id, _)| id.to_owned());
+    PreviousGroupSnapshot {
+        group_ids,
+        weight: acct_meta.weight,
+        weight_rule_id,
+    }
+}
+
+fn restore_target_weight(
+    rules: &[GroupRule],
+    level: Level,
+    plan: &str,
+    snap: &PreviousGroupSnapshot,
+) -> Option<u16> {
+    let after_w = winning_weight_rule(rules, &level, plan);
+    if after_w.map(|(id, _)| id) == snap.weight_rule_id.as_deref() {
+        snap.weight
+    } else {
+        after_w.map(|(_, w)| w)
+    }
+}
+
 /// 一个账号的判定或套餐变化
 struct Transition {
     account_id: String,
@@ -466,6 +548,10 @@ struct Transition {
     from_plan: String,
     to_plan: String,
     target_weight: Option<(String, u16)>,
+    mode: GroupActionMode,
+    existing_previous: Option<PreviousGroupSnapshot>,
+    captured_previous: Option<PreviousGroupSnapshot>,
+    needs_capture: bool,
 }
 
 impl Transition {
@@ -475,13 +561,48 @@ impl Transition {
         let after = rule.admits(Some(&self.to), Some(&self.to_plan));
         (before != after).then_some(after)
     }
+
+    fn next_previous(&self) -> Option<PreviousGroupSnapshot> {
+        match &self.mode {
+            GroupActionMode::Isolate => self
+                .existing_previous
+                .clone()
+                .or_else(|| self.captured_previous.clone()),
+            GroupActionMode::Restore(_) => None,
+            GroupActionMode::Normal => self
+                .existing_previous
+                .clone()
+                .or_else(|| self.captured_previous.clone()),
+        }
+    }
 }
 
 struct SyncAccountPlan {
     account_id: String,
     level: Level,
     plan: String,
+    from: Option<(Level, String)>,
     target_weight: Option<(String, u16)>,
+    mode: GroupActionMode,
+    existing_previous: Option<PreviousGroupSnapshot>,
+    captured_previous: Option<PreviousGroupSnapshot>,
+    needs_capture: bool,
+}
+
+impl SyncAccountPlan {
+    fn next_previous(&self) -> Option<PreviousGroupSnapshot> {
+        match &self.mode {
+            GroupActionMode::Isolate => self
+                .existing_previous
+                .clone()
+                .or_else(|| self.captured_previous.clone()),
+            GroupActionMode::Restore(_) => None,
+            GroupActionMode::Normal => self
+                .existing_previous
+                .clone()
+                .or_else(|| self.captured_previous.clone()),
+        }
+    }
 }
 
 impl Groups {
@@ -583,25 +704,52 @@ impl Groups {
         let mut transitions = Vec::new();
         for a in candidates {
             let plan = plan_of(a);
-            let (current, applied_level, applied_plan) =
-                store::group_snapshot(host, &a.account_id).await?;
-            match applied_level {
+            let snap = store::group_snapshot(host, &a.account_id).await?;
+            match snap.grouped_level {
                 // 起点：不调整
-                None => store::set_grouped_snapshot(host, &a.account_id, current, &plan).await?,
+                None => {
+                    store::set_grouped_snapshot(
+                        host,
+                        &a.account_id,
+                        snap.level,
+                        &plan,
+                        snap.grouped_previous,
+                    )
+                    .await?;
+                }
                 Some(from_level) => {
                     // 旧版历史未记录 grouped_plan：按当前类型平滑补记，不误触发迁移
-                    let (from_plan, missing_plan) = match applied_plan {
+                    let (from_plan, missing_plan) = match snap.grouped_plan {
                         Some(p) => (p, false),
                         None => (plan.clone(), true),
                     };
-                    if from_level == current && from_plan == plan {
+                    if from_level == snap.level && from_plan == plan {
                         if missing_plan {
-                            store::set_grouped_snapshot(host, &a.account_id, current, &plan)
-                                .await?;
+                            store::set_grouped_snapshot(
+                                host,
+                                &a.account_id,
+                                snap.level,
+                                &plan,
+                                snap.grouped_previous,
+                            )
+                            .await?;
                         }
                     } else {
+                        let mode = decide_mode(
+                            &config.rules,
+                            snap.level,
+                            &plan,
+                            snap.grouped_previous.as_ref(),
+                        );
+                        let needs_capture = needs_snapshot_capture(
+                            &config.rules,
+                            Some((from_level, from_plan.as_str())),
+                            (snap.level, plan.as_str()),
+                            &mode,
+                            snap.grouped_previous.as_ref(),
+                        );
                         let before_w = winning_weight_rule(&config.rules, &from_level, &from_plan);
-                        let after_w = winning_weight_rule(&config.rules, &current, &plan);
+                        let after_w = winning_weight_rule(&config.rules, &snap.level, &plan);
                         let target_weight = match after_w {
                             Some((rule_id, w)) if before_w != Some((rule_id, w)) => {
                                 Some((rule_id.to_owned(), w))
@@ -611,10 +759,14 @@ impl Groups {
                         transitions.push(Transition {
                             account_id: a.account_id.clone(),
                             from: from_level,
-                            to: current,
+                            to: snap.level,
                             from_plan,
                             to_plan: plan,
                             target_weight,
+                            mode,
+                            existing_previous: snap.grouped_previous,
+                            captured_previous: None,
+                            needs_capture,
                         });
                     }
                 }
@@ -649,21 +801,240 @@ impl Groups {
         let mut statuses = lock(&self.state).status.rules.clone();
         statuses.retain(|id, _| config.rules.iter().any(|r| &r.id == id));
 
-        let owned_failed = self
-            .apply_owned(host, &config, &transitions, &mut changes, &mut statuses)
-            .await;
-        let (cpr_failed, cpr_error) =
-            apply_cpr_updates(host, &config, &transitions, &mut changes, &mut statuses).await;
+        let existing_rules: Vec<&GroupRule> = config
+            .rules
+            .iter()
+            .filter(|r| r.group_id.is_some())
+            .collect();
+        let need_pre_admin = transitions.iter().any(|t| {
+            t.needs_capture
+                || matches!(
+                    t.mode,
+                    GroupActionMode::Isolate | GroupActionMode::Restore(_)
+                )
+                || t.target_weight.is_some()
+                || existing_rules.iter().any(|r| t.action(r).is_some())
+        });
 
-        let mut failed_accounts = owned_failed;
-        failed_accounts.extend(cpr_failed);
+        let mut failed_accounts = BTreeSet::new();
+        let mut cpr_error: Option<String> = None;
+        let admin = Admin::new(host);
+        let mut pre_cpr_groups: Option<Vec<AccountGroupRef>> = None;
+        let mut pre_meta: Option<HashMap<String, AccountAdminMeta>> = None;
+
+        if need_pre_admin {
+            match admin.groups().await {
+                Ok(groups) => pre_cpr_groups = Some(groups),
+                Err(reason) => {
+                    cpr_error = Some(reason.clone());
+                    for rule in &existing_rules {
+                        statuses.entry(rule.id.clone()).or_default().error = Some(reason.clone());
+                    }
+                    for t in &transitions {
+                        if t.needs_capture
+                            || matches!(
+                                t.mode,
+                                GroupActionMode::Isolate | GroupActionMode::Restore(_)
+                            )
+                            || t.target_weight.is_some()
+                            || existing_rules.iter().any(|r| t.action(r).is_some())
+                        {
+                            failed_accounts.insert(t.account_id.clone());
+                        }
+                    }
+                }
+            }
+            if pre_cpr_groups.is_some() {
+                match admin.openai_account_meta().await {
+                    Ok(meta) => {
+                        for t in &mut transitions {
+                            if t.needs_capture {
+                                if let Some(acct_meta) = meta.get(&t.account_id) {
+                                    t.captured_previous = Some(capture_previous_snapshot(
+                                        acct_meta,
+                                        &config.rules,
+                                        Some((t.from, t.from_plan.as_str())),
+                                    ));
+                                } else {
+                                    failed_accounts.insert(t.account_id.clone());
+                                }
+                            }
+                        }
+                        pre_meta = Some(meta);
+                    }
+                    Err(reason) => {
+                        cpr_error = Some(reason.clone());
+                        for rule in &existing_rules {
+                            statuses.entry(rule.id.clone()).or_default().error =
+                                Some(reason.clone());
+                        }
+                        for t in &transitions {
+                            if t.needs_capture
+                                || matches!(
+                                    t.mode,
+                                    GroupActionMode::Isolate | GroupActionMode::Restore(_)
+                                )
+                                || t.target_weight.is_some()
+                                || existing_rules.iter().any(|r| t.action(r).is_some())
+                            {
+                                failed_accounts.insert(t.account_id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 先确保需要的插件自建分组和现有分组就绪，再对 Isolate 做至少命中 1 条可用规则的防误删守卫
+        let mut live_owned: Vec<(&GroupRule, String, String)> = Vec::new();
+        for rule in config.rules.iter().filter(|r| r.group_id.is_none()) {
+            let referenced = transitions.iter().any(|t| {
+                !failed_accounts.contains(&t.account_id)
+                    && (t.action(rule).is_some()
+                        || matches!(
+                            t.mode,
+                            GroupActionMode::Isolate | GroupActionMode::Restore(_)
+                        ))
+            });
+            if !referenced {
+                continue;
+            }
+            let status = statuses.entry(rule.id.clone()).or_default();
+            match self.ensure(host, rule).await {
+                Ok((id, name)) => {
+                    status.group_id = id.clone();
+                    status.group_name = name.clone();
+                    status.error = None;
+                    live_owned.push((rule, id, name));
+                }
+                Err(error) => {
+                    status.error = Some(host_message(&error));
+                }
+            }
+        }
+
+        let mut live_existing: Vec<(&GroupRule, &str, String)> = Vec::new();
+        if let Some(groups) = pre_cpr_groups.as_deref() {
+            for rule in &existing_rules {
+                let status = statuses.entry(rule.id.clone()).or_default();
+                describe_existing(rule, Ok(groups), status);
+                if status.error.is_none() {
+                    live_existing.push((
+                        rule,
+                        rule.group_id.as_deref().unwrap_or_default(),
+                        status.group_name.clone(),
+                    ));
+                }
+            }
+        }
+
+        for t in &transitions {
+            if matches!(t.mode, GroupActionMode::Isolate)
+                && !failed_accounts.contains(&t.account_id)
+            {
+                let has_live_target = live_owned
+                    .iter()
+                    .any(|(r, _, _)| r.admits(Some(&t.to), Some(&t.to_plan)))
+                    || live_existing
+                        .iter()
+                        .any(|(r, _, _)| r.admits(Some(&t.to), Some(&t.to_plan)));
+                if !has_live_target {
+                    failed_accounts.insert(t.account_id.clone());
+                }
+            }
+        }
+
+        let owned_plans: Vec<OwnedPlan<'_>> = transitions
+            .iter()
+            .map(|t| OwnedPlan {
+                account_id: &t.account_id,
+                level: t.to,
+                plan: &t.to_plan,
+                mode: &t.mode,
+            })
+            .collect();
+        let (owned_failed, owned_changed) = apply_owned_members(
+            host,
+            &live_owned,
+            &owned_plans,
+            pre_meta.as_ref(),
+            &failed_accounts,
+            |i, rule| transitions[i].action(rule),
+            &mut changes,
+            &mut statuses,
+        )
+        .await;
+        failed_accounts.extend(owned_failed);
+
+        if let (Some(cpr_groups), Some(meta_snapshot)) = (pre_cpr_groups.as_deref(), pre_meta) {
+            let meta = if owned_changed {
+                match admin.openai_account_meta().await {
+                    Ok(fresh) => Some(fresh),
+                    Err(reason) => {
+                        cpr_error = Some(reason.clone());
+                        for t in &transitions {
+                            if matches!(
+                                t.mode,
+                                GroupActionMode::Isolate | GroupActionMode::Restore(_)
+                            ) || t.target_weight.is_some()
+                                || !live_existing.is_empty()
+                            {
+                                failed_accounts.insert(t.account_id.clone());
+                            }
+                        }
+                        None
+                    }
+                }
+            } else {
+                Some(meta_snapshot)
+            };
+            if let Some(meta) = meta {
+                let intents: Vec<CprAccountIntent<'_>> = transitions
+                    .iter()
+                    .map(|t| CprAccountIntent {
+                        account_id: &t.account_id,
+                        level: t.to,
+                        plan: &t.to_plan,
+                        mode: &t.mode,
+                        target_weight: t.target_weight.as_ref().map(|(id, w)| (id.as_str(), *w)),
+                    })
+                    .collect();
+                let owned_refs: Vec<(&GroupRule, &str, &str)> = live_owned
+                    .iter()
+                    .map(|(rule, gid, name)| (*rule, gid.as_str(), name.as_str()))
+                    .collect();
+                let existing_refs: Vec<(&GroupRule, &str, &str)> = live_existing
+                    .iter()
+                    .map(|(rule, gid, name)| (*rule, *gid, name.as_str()))
+                    .collect();
+                let (cpr_failed, err) = execute_cpr_batches(
+                    &admin,
+                    &config.rules,
+                    cpr_groups,
+                    &meta,
+                    &owned_refs,
+                    &existing_refs,
+                    &intents,
+                    &failed_accounts,
+                    |i, rule| transitions[i].action(rule),
+                    &mut changes,
+                    &mut statuses,
+                )
+                .await;
+                failed_accounts.extend(cpr_failed);
+                if cpr_error.is_none() {
+                    cpr_error = err;
+                }
+            }
+        }
 
         let mut succeeded_changes = Vec::new();
         for (i, t) in transitions.iter().enumerate() {
             if failed_accounts.contains(&t.account_id) {
                 continue;
             }
-            store::set_grouped_snapshot(host, &t.account_id, t.to, &t.to_plan).await?;
+            store::set_grouped_snapshot(host, &t.account_id, t.to, &t.to_plan, t.next_previous())
+                .await?;
             let c = &changes[i];
             if c.from != c.to
                 || !c.added.is_empty()
@@ -722,8 +1093,10 @@ impl Groups {
             let mut next_plans = HashMap::new();
             for a in accounts.iter().filter(|a| supported(a)) {
                 let plan = plan_of(a);
-                let (current, _, _) = store::group_snapshot(host, &a.account_id).await?;
-                store::set_grouped_snapshot(host, &a.account_id, current, &plan).await?;
+                let snap = store::group_snapshot(host, &a.account_id).await?;
+                let kept_prev = snap.grouped_previous.filter(|_| snap.level.abnormal());
+                store::set_grouped_snapshot(host, &a.account_id, snap.level, &plan, kept_prev)
+                    .await?;
                 next_plans.insert(a.account_id.clone(), plan);
             }
             let mut state = lock(&self.state);
@@ -828,6 +1201,16 @@ impl Groups {
             }
         }
 
+        let mut live_cpr_names: HashMap<&str, &str> = cpr_groups
+            .iter()
+            .map(|g| (g.id.as_str(), g.name.as_str()))
+            .collect();
+        for r in &resolved {
+            if let Some(gid) = r.cpr_gid.as_deref() {
+                live_cpr_names.entry(gid).or_insert(r.name.as_str());
+            }
+        }
+
         let supported_accounts: Vec<&AuthRuntimeAccount> =
             accounts.iter().filter(|a| supported(a)).collect();
         let mut items = Vec::new();
@@ -843,27 +1226,105 @@ impl Groups {
                 ));
                 continue;
             };
-            let (level, _, _) = store::group_snapshot(host, &a.account_id).await?;
+            let snap = store::group_snapshot(host, &a.account_id).await?;
+            let level = snap.level;
             let plan = plan_of(a);
+            let mode = decide_mode(&config.rules, level, &plan, snap.grouped_previous.as_ref());
             let current_groups: BTreeSet<&str> =
                 acct_meta.groups.iter().map(|g| g.id.as_str()).collect();
             let mut added = Vec::new();
             let mut removed = Vec::new();
 
-            for r in &resolved {
-                let should_be_in = r.rule.admits(Some(&level), Some(&plan));
-                let currently_in = r
-                    .cpr_gid
-                    .as_deref()
-                    .is_some_and(|gid| current_groups.contains(gid));
-                if should_be_in && !currently_in {
-                    added.push(r.name.clone());
-                } else if !should_be_in && currently_in {
-                    removed.push(r.name.clone());
+            match &mode {
+                GroupActionMode::Isolate => {
+                    let has_live_target = resolved
+                        .iter()
+                        .any(|r| r.cpr_gid.is_some() && r.rule.admits(Some(&level), Some(&plan)));
+                    if has_live_target {
+                        let desired: BTreeSet<&str> = resolved
+                            .iter()
+                            .filter_map(|r| {
+                                r.cpr_gid
+                                    .as_deref()
+                                    .filter(|_| r.rule.admits(Some(&level), Some(&plan)))
+                            })
+                            .collect();
+                        for r in &resolved {
+                            if r.cpr_gid.is_none() && r.rule.admits(Some(&level), Some(&plan)) {
+                                added.push(r.name.clone());
+                            }
+                        }
+                        for r in &resolved {
+                            if let Some(gid) = r.cpr_gid.as_deref()
+                                && desired.contains(gid)
+                                && !current_groups.contains(gid)
+                            {
+                                added.push(r.name.clone());
+                            }
+                        }
+                        for g in &acct_meta.groups {
+                            if !desired.contains(g.id.as_str()) {
+                                removed.push(g.name.clone());
+                            }
+                        }
+                    }
+                }
+                GroupActionMode::Restore(prev) => {
+                    let excluded: BTreeSet<&str> = resolved
+                        .iter()
+                        .filter_map(|r| {
+                            r.cpr_gid
+                                .as_deref()
+                                .filter(|_| !r.rule.admits(Some(&level), Some(&plan)))
+                        })
+                        .collect();
+                    let mut desired = current_groups.clone();
+                    for r in &resolved {
+                        let Some(gid) = r.cpr_gid.as_deref() else {
+                            if r.rule.admits(Some(&level), Some(&plan)) {
+                                added.push(r.name.clone());
+                            }
+                            continue;
+                        };
+                        if !r.rule.admits(Some(&level), Some(&plan)) {
+                            if desired.remove(gid) {
+                                removed.push(r.name.clone());
+                            }
+                        } else if desired.insert(gid) {
+                            added.push(r.name.clone());
+                        }
+                    }
+                    for prev_gid in &prev.group_ids {
+                        if !excluded.contains(prev_gid.as_str())
+                            && let Some(name) = live_cpr_names.get(prev_gid.as_str())
+                            && desired.insert(prev_gid.as_str())
+                        {
+                            added.push((*name).to_owned());
+                        }
+                    }
+                }
+                GroupActionMode::Normal => {
+                    for r in &resolved {
+                        let should_be_in = r.rule.admits(Some(&level), Some(&plan));
+                        let currently_in = r
+                            .cpr_gid
+                            .as_deref()
+                            .is_some_and(|gid| current_groups.contains(gid));
+                        if should_be_in && !currently_in {
+                            added.push(r.name.clone());
+                        } else if !should_be_in && currently_in {
+                            removed.push(r.name.clone());
+                        }
+                    }
                 }
             }
 
-            let target_w = winning_weight_rule(&config.rules, &level, &plan).map(|(_, w)| w);
+            let target_w = match &mode {
+                GroupActionMode::Restore(prev) => {
+                    restore_target_weight(&config.rules, level, &plan, prev)
+                }
+                _ => winning_weight_rule(&config.rules, &level, &plan).map(|(_, w)| w),
+            };
             let (weight_from, weight_to) = match target_w {
                 Some(w) if acct_meta.weight != Some(w) => (acct_meta.weight, Some(w)),
                 _ => (None, None),
@@ -921,8 +1382,21 @@ impl Groups {
         let mut plans = Vec::with_capacity(supported_accounts.len());
         let mut current_plans = HashMap::with_capacity(supported_accounts.len());
         for a in &supported_accounts {
-            let (level, _, _) = store::group_snapshot(host, &a.account_id).await?;
+            let snap = store::group_snapshot(host, &a.account_id).await?;
+            let level = snap.level;
             let plan = plan_of(a);
+            let from = snap.grouped_level.map(|fl| {
+                let fp = snap.grouped_plan.unwrap_or_else(|| plan.clone());
+                (fl, fp)
+            });
+            let mode = decide_mode(&config.rules, level, &plan, snap.grouped_previous.as_ref());
+            let needs_capture = needs_snapshot_capture(
+                &config.rules,
+                from.as_ref().map(|(fl, fp)| (*fl, fp.as_str())),
+                (level, plan.as_str()),
+                &mode,
+                snap.grouped_previous.as_ref(),
+            );
             let target_weight =
                 winning_weight_rule(&config.rules, &level, &plan).map(|(id, w)| (id.to_owned(), w));
             current_plans.insert(a.account_id.clone(), plan.clone());
@@ -930,7 +1404,12 @@ impl Groups {
                 account_id: a.account_id.clone(),
                 level,
                 plan,
+                from,
                 target_weight,
+                mode,
+                existing_previous: snap.grouped_previous,
+                captured_previous: None,
+                needs_capture,
             });
         }
 
@@ -994,68 +1473,85 @@ impl Groups {
             })
             .collect();
         let mut failed_accounts = BTreeSet::new();
-        let mut owned_changed = false;
 
-        // 1. 对齐插件自建分组的成员
-        for (rule, owned_gid, owned_name) in &live_owned {
-            let actions: Vec<(usize, bool)> = plans
-                .iter()
-                .enumerate()
-                .filter_map(|(i, p)| {
-                    let acct_meta = meta.get(&p.account_id)?;
-                    let currently_in = acct_meta.groups.iter().any(|g| g.id == *owned_gid);
-                    let should_be_in = rule.admits(Some(&p.level), Some(&p.plan));
-                    (currently_in != should_be_in).then_some((i, should_be_in))
-                })
-                .collect();
-            if actions.is_empty() {
-                continue;
+        for p in &mut plans {
+            if p.needs_capture {
+                if let Some(acct_meta) = meta.get(&p.account_id) {
+                    p.captured_previous = Some(capture_previous_snapshot(
+                        acct_meta,
+                        &config.rules,
+                        p.from.as_ref().map(|(fl, fp)| (*fl, fp.as_str())),
+                    ));
+                } else {
+                    failed_accounts.insert(p.account_id.clone());
+                }
             }
-            owned_changed = true;
-            let status = statuses.entry(rule.id.clone()).or_default();
-            for chunk in actions.chunks(CHUNK) {
-                let pick = |add: bool| -> Vec<String> {
-                    chunk
+            if matches!(p.mode, GroupActionMode::Isolate)
+                && !failed_accounts.contains(&p.account_id)
+            {
+                let has_live_target = live_owned
+                    .iter()
+                    .any(|(r, _, _)| r.admits(Some(&p.level), Some(&p.plan)))
+                    || live_existing
                         .iter()
-                        .filter(|(_, a)| *a == add)
-                        .map(|(i, _)| plans[*i].account_id.clone())
-                        .collect()
-                };
-                match host
-                    .change_group_members(GroupMembersChange {
-                        resource_key: rule.id.clone(),
-                        add: pick(true),
-                        remove: pick(false),
-                    })
-                    .await
-                {
-                    Ok(_) => {
-                        for &(i, add) in chunk {
-                            let list = if add {
-                                &mut changes[i].added
-                            } else {
-                                &mut changes[i].removed
-                            };
-                            list.push(owned_name.clone());
-                        }
-                    }
-                    Err(error) => {
-                        let msg = host_message(&error);
-                        status.error = Some(msg.clone());
-                        warnings.push(format!("分组“{owned_name}”成员更新失败：{msg}"));
-                        for &(i, _) in chunk {
-                            failed_accounts.insert(plans[i].account_id.clone());
-                        }
-                    }
+                        .any(|(r, _, _)| r.admits(Some(&p.level), Some(&p.plan)));
+                if !has_live_target {
+                    failed_accounts.insert(p.account_id.clone());
                 }
             }
         }
 
-        // 2. 若插件分组发生过变动且还需要整体写回现有分组，必须先刷新账号元数据，避免覆盖刚改过的自建分组
+        // 1. 对齐插件自建分组的成员
+        let owned_plans: Vec<OwnedPlan<'_>> = plans
+            .iter()
+            .map(|p| OwnedPlan {
+                account_id: &p.account_id,
+                level: p.level,
+                plan: &p.plan,
+                mode: &p.mode,
+            })
+            .collect();
+        let (owned_failed, owned_changed) = apply_owned_members(
+            host,
+            &live_owned,
+            &owned_plans,
+            Some(&meta),
+            &failed_accounts,
+            |i, rule| {
+                let acct_meta = meta.get(&plans[i].account_id)?;
+                let owned_gid = live_owned
+                    .iter()
+                    .find(|(r, _, _)| r.id == rule.id)
+                    .map(|(_, gid, _)| gid.as_str())?;
+                let currently_in = acct_meta.groups.iter().any(|g| g.id == owned_gid);
+                let should_be_in = rule.admits(Some(&plans[i].level), Some(&plans[i].plan));
+                (currently_in != should_be_in).then_some(should_be_in)
+            },
+            &mut changes,
+            &mut statuses,
+        )
+        .await;
+        for id in &owned_failed {
+            failed_accounts.insert(id.clone());
+        }
+        for (rule, _, owned_name) in &live_owned {
+            if let Some(err) = statuses.get(&rule.id).and_then(|s| s.error.as_deref()) {
+                warnings.push(format!("分组“{owned_name}”成员更新失败：{err}"));
+            }
+        }
+
+        // 2. 若插件分组发生过变动且还需要整体写回 CPR 分组，必须先刷新账号元数据，避免覆盖刚改过的自建分组
         let mut cpr_write_error: Option<String> = None;
-        let needs_weight = plans.iter().any(|p| p.target_weight.is_some());
-        if !live_existing.is_empty() || needs_weight {
-            if owned_changed && !live_existing.is_empty() {
+        let needs_cpr = !live_existing.is_empty()
+            || plans.iter().any(|p| {
+                p.target_weight.is_some()
+                    || matches!(
+                        p.mode,
+                        GroupActionMode::Isolate | GroupActionMode::Restore(_)
+                    )
+            });
+        if needs_cpr {
+            if owned_changed {
                 meta = admin
                     .openai_account_meta()
                     .await
@@ -1065,19 +1561,36 @@ impl Groups {
                 .iter()
                 .map(|p| CprAccountIntent {
                     account_id: &p.account_id,
+                    level: p.level,
+                    plan: &p.plan,
+                    mode: &p.mode,
                     target_weight: p.target_weight.as_ref().map(|(id, w)| (id.as_str(), *w)),
                 })
                 .collect();
-            let live_refs: Vec<(&GroupRule, &str, &str)> = live_existing
+            let owned_refs: Vec<(&GroupRule, &str, &str)> = live_owned
+                .iter()
+                .map(|(rule, gid, name)| (*rule, gid.as_str(), name.as_str()))
+                .collect();
+            let existing_refs: Vec<(&GroupRule, &str, &str)> = live_existing
                 .iter()
                 .map(|(rule, gid, name)| (*rule, *gid, name.as_str()))
                 .collect();
             let (cpr_failed, err) = execute_cpr_batches(
                 &admin,
+                &config.rules,
+                &cpr_groups,
                 &meta,
-                &live_refs,
+                &owned_refs,
+                &existing_refs,
                 &intents,
-                |i, rule| Some(rule.admits(Some(&plans[i].level), Some(&plans[i].plan))),
+                &failed_accounts,
+                |i, rule| {
+                    let acct_meta = meta.get(&plans[i].account_id)?;
+                    let gid = rule.group_id.as_deref()?;
+                    let currently_in = acct_meta.groups.iter().any(|g| g.id == gid);
+                    let should_be_in = rule.admits(Some(&plans[i].level), Some(&plans[i].plan));
+                    (currently_in != should_be_in).then_some(should_be_in)
+                },
                 &mut changes,
                 &mut statuses,
             )
@@ -1096,7 +1609,8 @@ impl Groups {
             if failed_accounts.contains(&p.account_id) {
                 continue;
             }
-            store::set_grouped_snapshot(host, &p.account_id, p.level, &p.plan).await?;
+            store::set_grouped_snapshot(host, &p.account_id, p.level, &p.plan, p.next_previous())
+                .await?;
             let c = &changes[i];
             if !c.added.is_empty() || !c.removed.is_empty() || c.weight_to.is_some() {
                 affected_accounts += 1;
@@ -1158,81 +1672,106 @@ impl Groups {
         lock(&self.state).owned_group_ids.insert(group.id.clone());
         Ok((group.id, group.name))
     }
+}
 
-    async fn apply_owned(
-        &self,
-        host: &HostClient,
-        config: &GroupConfig,
-        transitions: &[Transition],
-        changes: &mut [Change],
-        statuses: &mut BTreeMap<String, RuleStatus>,
-    ) -> BTreeSet<String> {
-        let mut failed_accounts = BTreeSet::new();
-        for rule in config.rules.iter().filter(|r| r.group_id.is_none()) {
-            let actions: Vec<(usize, bool)> = transitions
-                .iter()
-                .enumerate()
-                .filter_map(|(i, t)| t.action(rule).map(|a| (i, a)))
-                .collect();
-            if actions.is_empty() {
+struct OwnedPlan<'a> {
+    account_id: &'a str,
+    level: Level,
+    plan: &'a str,
+    mode: &'a GroupActionMode,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_owned_members(
+    host: &HostClient,
+    live_owned: &[(&GroupRule, String, String)],
+    plans: &[OwnedPlan<'_>],
+    pre_meta: Option<&HashMap<String, AccountAdminMeta>>,
+    skip_accounts: &BTreeSet<String>,
+    normal_action: impl Fn(usize, &GroupRule) -> Option<bool>,
+    changes: &mut [Change],
+    statuses: &mut BTreeMap<String, RuleStatus>,
+) -> (BTreeSet<String>, bool) {
+    let mut failed_accounts = BTreeSet::new();
+    let mut changed = false;
+    for (rule, group_id, group_name) in live_owned {
+        let actions: Vec<(usize, bool)> = plans
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !skip_accounts.contains(p.account_id))
+            .filter_map(|(i, p)| match p.mode {
+                GroupActionMode::Isolate => {
+                    let should_be_in = rule.admits(Some(&p.level), Some(p.plan));
+                    if let Some(acct_meta) = pre_meta.and_then(|m| m.get(p.account_id)) {
+                        let currently_in = acct_meta.groups.iter().any(|g| g.id == *group_id);
+                        (currently_in != should_be_in).then_some((i, should_be_in))
+                    } else {
+                        normal_action(i, rule).map(|a| (i, a))
+                    }
+                }
+                GroupActionMode::Restore(snap) => {
+                    let should_be_in = rule.admits(Some(&p.level), Some(p.plan));
+                    if let Some(acct_meta) = pre_meta.and_then(|m| m.get(p.account_id)) {
+                        let currently_in = acct_meta.groups.iter().any(|g| g.id == *group_id);
+                        (currently_in != should_be_in).then_some((i, should_be_in))
+                    } else if should_be_in {
+                        Some((i, true))
+                    } else {
+                        let _ = snap;
+                        normal_action(i, rule).filter(|add| !*add).map(|a| (i, a))
+                    }
+                }
+                GroupActionMode::Normal => normal_action(i, rule).map(|a| (i, a)),
+            })
+            .collect();
+        if actions.is_empty() {
+            continue;
+        }
+        changed = true;
+        let status = statuses.entry(rule.id.clone()).or_default();
+        let mut rule_error = None;
+        for chunk in actions.chunks(CHUNK) {
+            if rule_error.is_some() {
+                for &(i, _) in chunk {
+                    failed_accounts.insert(plans[i].account_id.to_owned());
+                }
                 continue;
             }
-            let status = statuses.entry(rule.id.clone()).or_default();
-            let (group_id, group_name) = match self.ensure(host, rule).await {
-                Ok(found) => found,
-                // 重名等配置问题：等用户改规则，不重试
-                Err(error) => {
-                    status.error = Some(host_message(&error));
-                    continue;
-                }
+            let pick = |add: bool| -> Vec<String> {
+                chunk
+                    .iter()
+                    .filter(|(_, a)| *a == add)
+                    .map(|(i, _)| plans[*i].account_id.to_owned())
+                    .collect()
             };
-            status.group_id = group_id;
-            status.group_name.clone_from(&group_name);
-            status.error = None;
-            let mut rule_error = None;
-            for chunk in actions.chunks(CHUNK) {
-                if rule_error.is_some() {
-                    for &(i, _) in chunk {
-                        failed_accounts.insert(transitions[i].account_id.clone());
-                    }
-                    continue;
+            if let Err(error) = host
+                .change_group_members(GroupMembersChange {
+                    resource_key: rule.id.clone(),
+                    add: pick(true),
+                    remove: pick(false),
+                })
+                .await
+            {
+                rule_error = Some(error);
+                for &(i, _) in chunk {
+                    failed_accounts.insert(plans[i].account_id.to_owned());
                 }
-                let pick = |add: bool| -> Vec<String> {
-                    chunk
-                        .iter()
-                        .filter(|(_, a)| *a == add)
-                        .map(|(i, _)| transitions[*i].account_id.clone())
-                        .collect()
-                };
-                if let Err(error) = host
-                    .change_group_members(GroupMembersChange {
-                        resource_key: rule.id.clone(),
-                        add: pick(true),
-                        remove: pick(false),
-                    })
-                    .await
-                {
-                    rule_error = Some(error);
-                    for &(i, _) in chunk {
-                        failed_accounts.insert(transitions[i].account_id.clone());
-                    }
-                } else {
-                    for &(i, add) in chunk {
-                        let list = if add {
-                            &mut changes[i].added
-                        } else {
-                            &mut changes[i].removed
-                        };
-                        list.push(group_name.clone());
-                    }
+            } else {
+                for &(i, add) in chunk {
+                    let list = if add {
+                        &mut changes[i].added
+                    } else {
+                        &mut changes[i].removed
+                    };
+                    list.push(group_name.clone());
                 }
-            }
-            if let Some(error) = rule_error {
-                status.error = Some(host_message(&error));
             }
         }
-        failed_accounts
+        if let Some(error) = rule_error {
+            status.error = Some(host_message(&error));
+        }
     }
+    (failed_accounts, changed)
 }
 
 fn describe_existing(
@@ -1261,43 +1800,123 @@ type CprBatchKey = (Option<Vec<String>>, Option<u16>);
 
 struct CprAccountIntent<'a> {
     account_id: &'a str,
+    level: Level,
+    plan: &'a str,
+    mode: &'a GroupActionMode,
     target_weight: Option<(&'a str, u16)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_cpr_batches(
     admin: &Admin<'_>,
+    rules: &[GroupRule],
+    cpr_groups: &[AccountGroupRef],
     meta: &HashMap<String, AccountAdminMeta>,
+    live_owned: &[(&GroupRule, &str, &str)],
     live_existing: &[(&GroupRule, &str, &str)],
     intents: &[CprAccountIntent<'_>],
+    skip_accounts: &BTreeSet<String>,
     rule_action: impl Fn(usize, &GroupRule) -> Option<bool>,
     changes: &mut [Change],
     statuses: &mut BTreeMap<String, RuleStatus>,
 ) -> (BTreeSet<String>, Option<String>) {
+    let mut live_cpr_names: HashMap<&str, &str> = cpr_groups
+        .iter()
+        .map(|g| (g.id.as_str(), g.name.as_str()))
+        .collect();
+    for &(_, gid, name) in live_owned.iter().chain(live_existing.iter()) {
+        live_cpr_names.entry(gid).or_insert(name);
+    }
+
     let mut batches: BTreeMap<CprBatchKey, Vec<usize>> = BTreeMap::new();
     let mut planned_groups: Vec<(Vec<String>, Vec<String>)> =
         vec![(Vec::new(), Vec::new()); intents.len()];
     let mut planned_weights: Vec<(Option<u16>, Option<u16>)> = vec![(None, None); intents.len()];
 
     for (i, intent) in intents.iter().enumerate() {
+        if skip_accounts.contains(intent.account_id) {
+            continue;
+        }
         let Some(acct_meta) = meta.get(intent.account_id) else {
             continue;
         };
         let current: BTreeSet<&str> = acct_meta.groups.iter().map(|g| g.id.as_str()).collect();
-        let mut desired = current.clone();
         let mut added_names = Vec::new();
         let mut removed_names = Vec::new();
-        for (rule, gid, name) in live_existing {
-            match rule_action(i, rule) {
-                Some(true) if desired.insert(gid) => added_names.push((*name).to_owned()),
-                Some(false) if desired.remove(gid) => removed_names.push((*name).to_owned()),
-                _ => {}
+        let (desired, desired_weight): (BTreeSet<&str>, Option<u16>) = match intent.mode {
+            GroupActionMode::Isolate => {
+                let desired: BTreeSet<&str> = live_owned
+                    .iter()
+                    .chain(live_existing.iter())
+                    .filter(|(rule, _, _)| rule.admits(Some(&intent.level), Some(intent.plan)))
+                    .map(|(_, gid, _)| *gid)
+                    .collect();
+                for g in &acct_meta.groups {
+                    if !desired.contains(g.id.as_str()) {
+                        removed_names.push(g.name.clone());
+                    }
+                }
+                for &gid in &desired {
+                    if !current.contains(gid)
+                        && let Some(name) = live_cpr_names.get(gid)
+                    {
+                        added_names.push((*name).to_owned());
+                    }
+                }
+                let weight = intent
+                    .target_weight
+                    .and_then(|(_, w)| (acct_meta.weight != Some(w)).then_some(w));
+                (desired, weight)
             }
-        }
+            GroupActionMode::Restore(snap) => {
+                let excluded: BTreeSet<&str> = live_owned
+                    .iter()
+                    .chain(live_existing.iter())
+                    .filter(|(rule, _, _)| !rule.admits(Some(&intent.level), Some(intent.plan)))
+                    .map(|(_, gid, _)| *gid)
+                    .collect();
+                let mut desired = current.clone();
+                for (rule, gid, name) in live_existing {
+                    if !rule.admits(Some(&intent.level), Some(intent.plan)) {
+                        if desired.remove(gid) {
+                            removed_names.push((*name).to_owned());
+                        }
+                    } else if desired.insert(gid) {
+                        added_names.push((*name).to_owned());
+                    }
+                }
+                for prev_gid in &snap.group_ids {
+                    if !excluded.contains(prev_gid.as_str())
+                        && let Some(name) = live_cpr_names.get(prev_gid.as_str())
+                        && desired.insert(prev_gid.as_str())
+                    {
+                        added_names.push((*name).to_owned());
+                    }
+                }
+                let weight = restore_target_weight(rules, intent.level, intent.plan, snap)
+                    .filter(|w| acct_meta.weight != Some(*w));
+                (desired, weight)
+            }
+            GroupActionMode::Normal => {
+                let mut desired = current.clone();
+                for (rule, gid, name) in live_existing {
+                    match rule_action(i, rule) {
+                        Some(true) if desired.insert(gid) => added_names.push((*name).to_owned()),
+                        Some(false) if desired.remove(gid) => {
+                            removed_names.push((*name).to_owned())
+                        }
+                        _ => {}
+                    }
+                }
+                let weight = intent
+                    .target_weight
+                    .and_then(|(_, w)| (acct_meta.weight != Some(w)).then_some(w));
+                (desired, weight)
+            }
+        };
+
         let desired_groups =
             (desired != current).then(|| desired.into_iter().map(str::to_owned).collect());
-        let desired_weight = intent
-            .target_weight
-            .and_then(|(_, w)| (acct_meta.weight != Some(w)).then_some(w));
         if desired_groups.is_some() || desired_weight.is_some() {
             planned_groups[i] = (added_names, removed_names);
             planned_weights[i] = (acct_meta.weight, desired_weight);
@@ -1336,7 +1955,9 @@ async fn execute_cpr_batches(
                     failed.insert(intents[i].account_id.to_owned());
                     if group_ids.is_some() {
                         for (rule, _, _) in live_existing {
-                            if rule_action(i, rule).is_some() {
+                            if !matches!(intents[i].mode, GroupActionMode::Normal)
+                                || rule_action(i, rule).is_some()
+                            {
                                 statuses.entry(rule.id.clone()).or_default().error =
                                     Some(reason.clone());
                             }
@@ -1352,111 +1973,4 @@ async fn execute_cpr_batches(
     }
 
     (failed, batch_error)
-}
-
-/// 经 CPR 管理员接口增量调整现有分组，并在命中带权重规则时更新 CPR 账号调度权重；
-/// 每个账号只在需要改既存分组时读写全部分组（保留手动加的组），权重只在进入新带权重规则且与现值不同时写入
-async fn apply_cpr_updates(
-    host: &HostClient,
-    config: &GroupConfig,
-    transitions: &[Transition],
-    changes: &mut [Change],
-    statuses: &mut BTreeMap<String, RuleStatus>,
-) -> (BTreeSet<String>, Option<String>) {
-    let existing_rules: Vec<&GroupRule> = config
-        .rules
-        .iter()
-        .filter(|r| r.group_id.is_some())
-        .collect();
-    let existing_needed: Vec<bool> = transitions
-        .iter()
-        .map(|t| existing_rules.iter().any(|rule| t.action(rule).is_some()))
-        .collect();
-    let needed_existing = existing_needed.iter().any(|v| *v);
-    let needed_weight = transitions.iter().any(|t| t.target_weight.is_some());
-    if !needed_existing && !needed_weight {
-        return (BTreeSet::new(), None);
-    }
-
-    let admin = Admin::new(host);
-    let mut live: Vec<(&GroupRule, &str, String)> = Vec::new();
-    if needed_existing {
-        let groups = match admin.groups().await {
-            Ok(groups) => groups,
-            Err(reason) => {
-                let mut failed = BTreeSet::new();
-                for (i, t) in transitions.iter().enumerate() {
-                    if existing_needed[i] || t.target_weight.is_some() {
-                        failed.insert(t.account_id.clone());
-                    }
-                }
-                for rule in &existing_rules {
-                    statuses.entry(rule.id.clone()).or_default().error = Some(reason.clone());
-                }
-                return (failed, Some(reason));
-            }
-        };
-        for rule in &existing_rules {
-            let status = statuses.entry(rule.id.clone()).or_default();
-            describe_existing(rule, Ok(&groups), status);
-            if status.error.is_none() {
-                live.push((
-                    rule,
-                    rule.group_id.as_deref().unwrap_or_default(),
-                    status.group_name.clone(),
-                ));
-            }
-        }
-    }
-
-    let has_live_existing = !live.is_empty()
-        && transitions
-            .iter()
-            .any(|t| live.iter().any(|(rule, _, _)| t.action(rule).is_some()));
-    if !has_live_existing && !needed_weight {
-        return (BTreeSet::new(), None);
-    }
-
-    let meta = match admin.openai_account_meta().await {
-        Ok(meta) => meta,
-        Err(reason) => {
-            let mut failed = BTreeSet::new();
-            for t in transitions {
-                if (has_live_existing && live.iter().any(|(rule, _, _)| t.action(rule).is_some()))
-                    || t.target_weight.is_some()
-                {
-                    failed.insert(t.account_id.clone());
-                }
-                if let Some((rule_id, _)) = &t.target_weight {
-                    statuses.entry(rule_id.clone()).or_default().error = Some(reason.clone());
-                }
-            }
-            for (rule, _, _) in &live {
-                statuses.entry(rule.id.clone()).or_default().error = Some(reason.clone());
-            }
-            return (failed, Some(reason));
-        }
-    };
-
-    let intents: Vec<CprAccountIntent<'_>> = transitions
-        .iter()
-        .map(|t| CprAccountIntent {
-            account_id: &t.account_id,
-            target_weight: t.target_weight.as_ref().map(|(id, w)| (id.as_str(), *w)),
-        })
-        .collect();
-    let live_refs: Vec<(&GroupRule, &str, &str)> = live
-        .iter()
-        .map(|(rule, gid, name)| (*rule, *gid, name.as_str()))
-        .collect();
-    execute_cpr_batches(
-        &admin,
-        &meta,
-        &live_refs,
-        &intents,
-        |i, rule| transitions[i].action(rule),
-        changes,
-        statuses,
-    )
-    .await
 }

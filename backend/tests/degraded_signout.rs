@@ -224,15 +224,7 @@ async fn prolite_and_pro_degraded_auto_sign_out_and_suppress_auto_relogin() {
         .await;
     assert_eq!(code, 200, "{body}");
 
-    // 前两次降智测票尚未满 3 次确认：不登出
-    for _ in 0..2 {
-        push_turnstate_degraded(&mut host);
-        let run = start_turnstate(&mut peer, &mut host, "acct_prolite").await;
-        assert_eq!(run["run"]["verdict"]["level"], "degraded");
-        assert!(revoked_sessions(&host, "acct_prolite").is_empty());
-    }
-
-    // 第 3 次测票确认变为降智 → 立刻自动登出所有设备 + 发送两条 TG 通知（判定变化 + 降智自动登出）
+    // 第 1 次降智测票确认变为降智 → 立刻自动登出所有设备 + 发送两条 TG 通知（判定变化 + 降智自动登出）
     push_turnstate_degraded(&mut host);
     push_sign_out_all_two_devices(&mut host);
     host.http.push_back(tg_ok());
@@ -313,14 +305,10 @@ async fn prolite_and_pro_degraded_auto_sign_out_and_suppress_auto_relogin() {
         "auto-relogin must be cancelled after auto degraded sign-out"
     );
 
-    // 非目标套餐（Plus）即使连续 3 次确认降智也不应自动登出
-    for i in 0..3 {
-        push_turnstate_degraded(&mut host);
-        if i == 2 {
-            host.http.push_back(tg_ok()); // 判定异常确认 TG 通知
-        }
-        start_turnstate(&mut peer, &mut host, "acct_plus").await;
-    }
+    // 非目标套餐（Plus）即使确认降智也不应自动登出
+    push_turnstate_degraded(&mut host);
+    host.http.push_back(tg_ok()); // 判定异常确认 TG 通知
+    start_turnstate(&mut peer, &mut host, "acct_plus").await;
     assert!(revoked_sessions(&host, "acct_plus").is_empty());
 }
 
@@ -330,14 +318,10 @@ async fn enabling_does_not_retroactively_sign_out_already_degraded_accounts() {
     host.accounts[0]["plan_type"] = json!("pro");
     let mut peer = Peer::start(probe_config()).await;
 
-    // 关闭状态下先确认降智
-    for i in 0..3 {
-        push_turnstate_degraded(&mut host);
-        if i == 2 {
-            host.http.push_back(tg_ok());
-        }
-        start_turnstate(&mut peer, &mut host, "acct_pro").await;
-    }
+    // 关闭状态下先确认降智（单次即确认）
+    push_turnstate_degraded(&mut host);
+    host.http.push_back(tg_ok());
+    start_turnstate(&mut peer, &mut host, "acct_pro").await;
     assert!(revoked_sessions(&host, "acct_pro").is_empty());
 
     // 之后才开启开关并跑维护：不回溯踢出历史降智账号
@@ -354,7 +338,7 @@ async fn enabling_does_not_retroactively_sign_out_already_degraded_accounts() {
     peer.reconcile(&mut host).await;
     assert!(revoked_sessions(&host, "acct_pro").is_empty());
 
-    // 先恢复正常，再重新确认降智 → 此时应该触发自动登出
+    // 先连续 3 次正常恢复，再单次降智 → 此时应该立刻触发自动登出
     for i in 0..3 {
         push_turnstate_ok(&mut host);
         if i == 2 {
@@ -362,15 +346,11 @@ async fn enabling_does_not_retroactively_sign_out_already_degraded_accounts() {
         }
         start_turnstate(&mut peer, &mut host, "acct_pro").await;
     }
-    for i in 0..3 {
-        push_turnstate_degraded(&mut host);
-        if i == 2 {
-            push_sign_out_all_two_devices(&mut host);
-            host.http.push_back(tg_ok());
-            host.http.push_back(tg_ok());
-        }
-        start_turnstate(&mut peer, &mut host, "acct_pro").await;
-    }
+    push_turnstate_degraded(&mut host);
+    push_sign_out_all_two_devices(&mut host);
+    host.http.push_back(tg_ok());
+    host.http.push_back(tg_ok());
+    start_turnstate(&mut peer, &mut host, "acct_pro").await;
     assert_eq!(
         revoked_sessions(&host, "acct_pro"),
         vec!["sess_other", "sess_cpr"]

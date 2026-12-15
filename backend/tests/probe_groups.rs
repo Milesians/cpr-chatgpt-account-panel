@@ -44,11 +44,13 @@ async fn save(peer: &mut Peer, host: &mut FakeHost, body: Value) -> (u64, Value)
         .await
 }
 
-/// 连续 3 次测票把当前判定确认成 `level`（ok 或 degraded）
+/// 确认判定：异常（suspect / degraded）只需 1 次，恢复正常（ok）需连续 3 次
 async fn confirm(peer: &mut Peer, host: &mut FakeHost, account: &str, level: &str) {
-    for _ in 0..3 {
+    let count = if level == "ok" { 3 } else { 1 };
+    for _ in 0..count {
         let tickets: &[&str] = match level {
             "ok" => &["gAAAAAticket-a", "gAAAAAticket-a"],
+            "suspect" => &["gAAAAAticket-a", "gAAAAAticket-b", "gAAAAAticket-b"],
             "degraded" => &[
                 "gAAAAAticket-a",
                 "gAAAAAticket-b",
@@ -619,11 +621,11 @@ async fn rule_weights_validate_and_follow_rule_order_precedence() {
     assert_eq!(change["weight_from"], 1);
     assert_eq!(change["weight_to"], 90);
 
-    // 2. acct_bad 离开带权重规则进入无权重的异常组（degraded）：保持当前权重 90 不变
+    // 2. acct_bad 离开带权重规则进入无权重的异常组（degraded）：保持当前权重 90 不变，且移出其他分组只保留异常组并记录快照
     confirm(&mut peer, &mut host, "acct_bad", "degraded").await;
     peer.reconcile(&mut host).await;
     assert_eq!(weight_of(&host, "acct_bad"), 90);
-    assert_eq!(cpr(&host, "acct_bad"), set(&[BAD, OTHER]));
+    assert_eq!(cpr(&host, "acct_bad"), set(&[BAD]));
 
     // 3. 把规则 1（权重 50）调到规则 0 前面；随后切换到另一个同样命中多规则的场景，验证顺序改变后新顺序生效
     let (status, _) = save(
@@ -865,14 +867,14 @@ async fn preview_and_manual_sync_align_all_accounts_and_are_idempotent() {
         .await;
     assert_eq!(status, 200, "{preview}");
     assert_eq!(preview["total_accounts"], 3);
-    assert_eq!(preview["affected_accounts"], 1);
+    assert_eq!(preview["affected_accounts"], 2);
     assert_eq!(preview["add_count"], 2); // acct_ok 加入 Team 正常 + MAIN
-    assert_eq!(preview["remove_count"], 1); // acct_ok 移出 BAD
+    assert_eq!(preview["remove_count"], 2); // acct_ok 移出 BAD，acct_bad 隔离移出 OTHER
     assert_eq!(preview["weight_change_count"], 1); // acct_ok 权重 1 -> 90
     assert!(members(&host, &team_id).is_empty());
     assert!(host.cpr_writes.is_empty());
 
-    // 立即同步：一次性对齐所有支持探测账号，保留手动分组 OTHER、保留未命中带权重规则账号（acct_bad）的权重 42、忽略 acct_key
+    // 立即同步：acct_ok 对齐正常分组与权重 90，acct_bad 隔离只保留 BAD 并记录快照、保持权重 42，acct_key 不动
     let (status, synced) = peer
         .api(
             "POST",
@@ -883,11 +885,11 @@ async fn preview_and_manual_sync_align_all_accounts_and_are_idempotent() {
         )
         .await;
     assert_eq!(status, 200, "{synced}");
-    assert_eq!(synced["affected_accounts"], 1);
+    assert_eq!(synced["affected_accounts"], 2);
     assert_eq!(members(&host, &team_id), set(&["acct_ok"]));
     assert_eq!(cpr(&host, "acct_ok"), set(&[MAIN, OTHER]));
     assert_eq!(weight_of(&host, "acct_ok"), 90);
-    assert_eq!(cpr(&host, "acct_bad"), set(&[BAD, OTHER]));
+    assert_eq!(cpr(&host, "acct_bad"), set(&[BAD]));
     assert_eq!(
         weight_of(&host, "acct_bad"),
         42,
@@ -899,7 +901,13 @@ async fn preview_and_manual_sync_align_all_accounts_and_are_idempotent() {
         "unsupported account untouched"
     );
     assert_eq!(synced["view"]["status"]["changes"][0]["source"], "manual");
-    assert_eq!(synced["view"]["status"]["changes"][0]["weight_to"], 90);
+    assert!(
+        synced["view"]["status"]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["account_id"] == "acct_ok" && c["weight_to"] == 90)
+    );
 
     // 幂等验证：立即再次预览应无任何待变更项；随后跑后台 reconcile 也不重复写入
     let (status, preview2) = peer
@@ -916,4 +924,89 @@ async fn preview_and_manual_sync_align_all_accounts_and_are_idempotent() {
     let writes_before = host.cpr_writes.len();
     peer.reconcile(&mut host).await;
     assert_eq!(host.cpr_writes.len(), writes_before);
+}
+
+#[tokio::test]
+async fn single_abnormal_isolates_with_snapshot_and_three_ok_restores_previous_groups() {
+    let mut host = cpr_host();
+    // acct_ok 原本在手动组 [MAIN, OTHER]，权重手动为 65
+    host.cpr_account_groups
+        .insert("acct_ok".into(), set(&[MAIN, OTHER]));
+    host.cpr_account_weights.insert("acct_ok".into(), 65);
+    let mut peer = Peer::start(admin_config()).await;
+
+    // 只配了一条异常规则（含权重 10），没有配置 ok 规则
+    let (status, view) = save(
+        &mut peer,
+        &mut host,
+        json!({"enabled": true, "rules": [
+            {"group_id": BAD, "levels": ["suspect", "degraded"], "weight": 10},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{view}");
+
+    // 1 次疑似立刻触发隔离：清空原有手动分组并只留在 BAD，权重改成 10，同时保存原先的 [MAIN, OTHER] + 权重 65
+    confirm(&mut peer, &mut host, "acct_ok", "suspect").await;
+    peer.reconcile(&mut host).await;
+    assert_eq!(cpr(&host, "acct_ok"), set(&[BAD]));
+    assert_eq!(weight_of(&host, "acct_ok"), 10);
+    assert_eq!(grouped_level(&host, "acct_ok"), "suspect");
+    let prev = &host.get("history", "acct_ok/turnstate").unwrap()["grouped_previous"];
+    assert_eq!(prev["group_ids"], json!([MAIN, OTHER]));
+    assert_eq!(prev["weight"], 65);
+
+    // 继续升级成降智：仍保持之前记录的 [MAIN, OTHER] 快照，不被 BAD 覆盖
+    confirm(&mut peer, &mut host, "acct_ok", "degraded").await;
+    peer.reconcile(&mut host).await;
+    assert_eq!(cpr(&host, "acct_ok"), set(&[BAD]));
+    assert_eq!(
+        host.get("history", "acct_ok/turnstate").unwrap()["grouped_previous"]["group_ids"],
+        json!([MAIN, OTHER])
+    );
+
+    // 恢复过程中：前两次 ok 不还原，第三次 ok 自动退出 BAD 并还原原先的 [MAIN, OTHER] 与权重 65，随后清除快照
+    for _ in 0..2 {
+        for t in ["gAAAAAticket-a", "gAAAAAticket-a"] {
+            host.http.push_back(ticket_reply(Some(t), None));
+        }
+        let (s, _) = peer
+            .api(
+                "POST",
+                "api/probe/start",
+                "",
+                Some(json!({"account_id":"acct_ok","method":"turnstate","model":"gpt-6-luna"})),
+                &mut host,
+            )
+            .await;
+        assert_eq!(s, 200);
+        peer.reconcile(&mut host).await;
+        assert_eq!(cpr(&host, "acct_ok"), set(&[BAD]));
+    }
+
+    // 第三次 ok（模拟期间 OTHER 在 CPR 被删除，剩余 MAIN 仍应顺利恢复而不因 404 卡住）
+    host.cpr_groups.retain(|g| g["id"] != OTHER);
+    for t in ["gAAAAAticket-a", "gAAAAAticket-a"] {
+        host.http.push_back(ticket_reply(Some(t), None));
+    }
+    let (s, _) = peer
+        .api(
+            "POST",
+            "api/probe/start",
+            "",
+            Some(json!({"account_id":"acct_ok","method":"turnstate","model":"gpt-6-luna"})),
+            &mut host,
+        )
+        .await;
+    assert_eq!(s, 200);
+    peer.reconcile(&mut host).await;
+    assert_eq!(cpr(&host, "acct_ok"), set(&[MAIN]));
+    assert_eq!(weight_of(&host, "acct_ok"), 65);
+    assert_eq!(grouped_level(&host, "acct_ok"), "ok");
+    assert!(
+        host.get("history", "acct_ok/turnstate")
+            .unwrap()
+            .get("grouped_previous")
+            .is_none_or(Value::is_null)
+    );
 }

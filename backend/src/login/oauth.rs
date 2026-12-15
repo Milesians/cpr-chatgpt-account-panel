@@ -25,7 +25,8 @@ use crate::login::totp::totp_code;
 
 pub const DEFAULT_ORIGIN: &str = "https://auth.openai.com";
 pub const DEFAULT_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-pub const DEFAULT_SCOPE: &str = "openid profile email offline_access";
+pub const DEFAULT_SCOPE: &str =
+    "openid profile email offline_access api.connectors.read api.connectors.invoke";
 pub const DEFAULT_REDIRECT: &str = "http://localhost:1455/auth/callback";
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_STEPS: usize = 24;
@@ -186,7 +187,7 @@ pub fn authorize_url(redirect_url: &str, state: &str, challenge: &str) -> String
     let redirect = normalize_redirect_url(redirect_url);
     let scope = encode(DEFAULT_SCOPE).replace("%20", "+");
     format!(
-        "{DEFAULT_ORIGIN}/oauth/authorize?client_id={}&code_challenge={}&code_challenge_method=S256&redirect_uri={}&response_type=code&scope={scope}&state={}",
+        "{DEFAULT_ORIGIN}/oauth/authorize?client_id={}&code_challenge={}&code_challenge_method=S256&redirect_uri={}&response_type=code&scope={scope}&state={}&id_token_add_organizations=true&codex_cli_simplified_flow=true",
         encode(DEFAULT_CLIENT_ID),
         encode(challenge),
         encode(&redirect),
@@ -255,6 +256,20 @@ pub async fn login_with_authorize_url(
     input: &LoginInput,
     auth_url: &str,
 ) -> Result<LoginCallbackOutput, LoginError> {
+    login_with_authorize_url_with_progress(host, egress, input, auth_url, None).await
+}
+
+/// 带阶段进度回调地使用外部 OAuth `authorize` 地址执行登录状态机，截下回调地址后返回（不换取令牌）
+///
+/// # Errors
+/// 任一步骤失败时返回结构化 [`LoginError`]
+pub async fn login_with_authorize_url_with_progress(
+    host: &HostClient,
+    egress: &Egress,
+    input: &LoginInput,
+    auth_url: &str,
+    progress: Option<ProgressSink<'_>>,
+) -> Result<LoginCallbackOutput, LoginError> {
     let email = input.email.trim().to_ascii_lowercase();
     if email.is_empty() {
         return Err(LoginError::new("identify", "email_missing", "缺少登录邮箱"));
@@ -295,7 +310,7 @@ pub async fn login_with_authorize_url(
         device_id: &identity.device_id,
         cookies: BTreeMap::from([("oai-did".to_owned(), identity.device_id.clone())]),
         stage: "connect",
-        progress: None,
+        progress,
     };
 
     let (callback_url, code) = flow.run_from_url(auth_url).await?;

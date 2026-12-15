@@ -207,6 +207,26 @@ pub struct PendingDegradedSignOut {
     pub at_ms: i64,
 }
 
+/// 异常/降智移组前记下的原 CPR 分组与权重快照；恢复正常并还原后清除
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviousGroupSnapshot {
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_rule_id: Option<String>,
+}
+
+/// 读取自动分组所需的账号当前状态与快照
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSnapshot {
+    pub level: Level,
+    pub grouped_level: Option<Level>,
+    pub grouped_plan: Option<String>,
+    pub grouped_previous: Option<PreviousGroupSnapshot>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct History {
     /// 最近的逐条摘要，旧的在前
@@ -227,6 +247,9 @@ struct History {
     /// 自动分组上次按哪个账号类型调整过；旧版数据为空，读取时按当前类型平滑补记
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grouped_plan: Option<String>,
+    /// 异常/降智移组前记录的原 CPR 分组与权重快照
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grouped_previous: Option<PreviousGroupSnapshot>,
     /// 自动测票正因为账号本身的问题受阻（只记在测票的历史里）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blocked: Option<Blocked>,
@@ -1003,23 +1026,24 @@ pub(crate) async fn enqueue_auto_sign_out_notice(
     ))
 }
 
-/// 账号测票的当前判定，以及自动分组上次按哪个（判定, 账号类型）调整过
+/// 账号测票的当前判定，以及自动分组上次按哪个（判定, 账号类型）调整过和隔离前原分组快照
 ///
 /// # Errors
 /// 回调失败时返回错误
 pub async fn group_snapshot(
     host: &HostClient,
     account_id: &str,
-) -> Result<(Level, Option<Level>, Option<String>), PluginFault> {
+) -> Result<GroupSnapshot, PluginFault> {
     let (history, _) = history_record(host, account_id, Method::Turnstate).await?;
-    Ok((
-        history.health_view().health.level,
-        history.grouped_level,
-        history.grouped_plan,
-    ))
+    Ok(GroupSnapshot {
+        level: history.health_view().health.level,
+        grouped_level: history.grouped_level,
+        grouped_plan: history.grouped_plan,
+        grouped_previous: history.grouped_previous,
+    })
 }
 
-/// 记下自动分组已按 `(level, plan)` 调整过（或以它为起点）
+/// 记下自动分组已按 `(level, plan)` 调整过（或以它为起点），并更新隔离前原分组快照
 ///
 /// # Errors
 /// 回调失败或一直冲突时返回错误
@@ -1028,15 +1052,20 @@ pub async fn set_grouped_snapshot(
     account_id: &str,
     level: Level,
     plan: &str,
+    grouped_previous: Option<PreviousGroupSnapshot>,
 ) -> Result<(), PluginFault> {
     let key = history_key(account_id, Method::Turnstate);
     for _ in 0..5 {
         let (mut history, version) = history_record(host, account_id, Method::Turnstate).await?;
-        if history.grouped_level == Some(level) && history.grouped_plan.as_deref() == Some(plan) {
+        if history.grouped_level == Some(level)
+            && history.grouped_plan.as_deref() == Some(plan)
+            && history.grouped_previous == grouped_previous
+        {
             return Ok(());
         }
         history.grouped_level = Some(level);
         history.grouped_plan = Some(plan.to_owned());
+        history.grouped_previous.clone_from(&grouped_previous);
         let mut expired = Vec::new();
         match put_history(host, &key, &mut history, version, &mut expired).await {
             Ok(()) => return delete_runs(host, expired).await,

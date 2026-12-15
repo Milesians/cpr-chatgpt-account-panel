@@ -128,7 +128,7 @@ async function save() {
 <template>
   <div class="flex flex-col gap-4 text-z-sm">
     <p class="m-0 text-z-text-secondary">
-      当启用账号的<strong>测票当前判定</strong>（连续 3 次确认）变为<strong>降智</strong>，且账号类型命中下方条件时，自动执行「登出所有设备」（连同 CPR 当前会话一起登出）。
+      当启用账号的<strong>测票当前判定</strong>（单次确认即生效）变为<strong>降智</strong>，且账号类型命中下方条件时，自动执行「登出所有设备」（连同 CPR 当前会话一起登出）。
     </p>
 
     <div class="flex flex-wrap items-center gap-3">
