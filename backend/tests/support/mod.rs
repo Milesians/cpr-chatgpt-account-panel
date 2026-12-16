@@ -99,6 +99,8 @@ pub struct FakeHost {
     pub cpr_oauth_starts: Vec<Value>,
     pub cpr_oauth_completes: Vec<Value>,
     pub cpr_next_plan_type: Option<String>,
+    /// 若设置了期望的凭据 schema_version（如 CPR 3.65+ 的 2），`oauth/start` 复登会严格校验并在不匹配时返回 400
+    pub cpr_expected_credential_schema: Option<u64>,
     /// 下一次 `host.http.proxy` 之前把这个代理停用（模拟核对之后、发请求之前被管理员停用）
     pub disable_proxy_before_http: Option<String>,
     cpr_pending_flows: HashMap<String, (Option<String>, String, Option<String>, String)>,
@@ -286,6 +288,19 @@ impl FakeHost {
                             json!({"code": 404, "message": "账号不存在", "data": null}),
                         );
                     }
+                    if let Some(expected) = self.cpr_expected_credential_schema {
+                        let actual = self
+                            .saved_credentials
+                            .get(acct_id)
+                            .and_then(|v| v["material"]["schema_version"].as_u64())
+                            .unwrap_or(1);
+                        if actual != expected {
+                            return (
+                                400,
+                                json!({"code": 400, "message": "授权返回的凭据无效", "data": null}),
+                            );
+                        }
+                    }
                     self.cpr_account_proxies
                         .get(acct_id)
                         .cloned()
@@ -369,7 +384,8 @@ impl FakeHost {
                         })
                     });
                     let mut updated = existing_creds;
-                    updated["material"]["schema_version"] = json!(1);
+                    updated["material"]["schema_version"] =
+                        json!(self.cpr_expected_credential_schema.unwrap_or(1));
                     updated["material"]["access_token"] =
                         json!(format!("cpr-oauth-access-{id}-{next_rev}"));
                     updated["material"]["refresh_token"] =

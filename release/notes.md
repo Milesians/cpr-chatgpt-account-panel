@@ -1,3 +1,9 @@
+## v0.3.14
+
+- 修复重登准备阶段把账号凭据 `schema_version` 强制改写为 `1` 导致在 CPR 3.65+（要求 `schema_version: 2`）上调用 `oauth/start` 报 `400` 凭据无效的问题：保留既有的正整数 `schema_version`，缺字段时默认写入 `2`。
+- 为此前已被旧版本写入 `schema_version: 1` 的历史账号新增重登自动自愈：若 `oauth/start` 返回 `400`，自动探测升级 `schema_version` 为 `2` 并刷新 `credential_revision` 后重试一次（失败则还原）。
+- 修复登录与 CPR 管理接口错误透传：透传 `400`/`404`/`409`/`422`/`429`，并将管理/上游登录失败由 `502`/`504` 改为 `424`，避免 Cloudflare 边缘劫持 502 响应并返回 `origin_bad_gateway` 掩盖真实插件报错。
+
 ## v0.3.13
 
 - 修复「免输重登」/ OAuth 重登准备阶段在修复缺失或异常的 `installation_id` / `schema_version` / 畸形 `cookies` 后未同步刷新 `credential_revision` 的问题，避免直连或内联代理账号在后续登录请求中触发 `409 credential_changed`，并在写回 CPR 凭据时规范化空字符串可选字段。

@@ -1883,6 +1883,7 @@ async fn browser_login_saves_groups_credentials_and_auto_login() {
 #[tokio::test]
 async fn relogin_on_errored_direct_account_refreshes_revision_after_credential_repair() {
     let mut host = FakeHost::new(&["acct_a"]);
+    host.cpr_expected_credential_schema = Some(2);
     // 模拟之前出错的直连账号：凭据处于 expired、没有绑代理、缺少 schema_version/installation_id、
     // 带着无效 cookie 且可选字段是空字符串（旧版本曾写入），且本地记录里残留 lastError
     host.cpr_account_proxies.insert("acct_a".into(), None);
@@ -1962,7 +1963,7 @@ async fn relogin_on_errored_direct_account_refreshes_revision_after_credential_r
 
     // 写回 CPR 的元数据中，空字符串已规范化为 None，且残留 cookie 已在登录后清零
     let saved = host.saved_credentials.get("acct_a").unwrap();
-    assert_eq!(saved["material"]["schema_version"], 1);
+    assert_eq!(saved["material"]["schema_version"], 2);
     assert_eq!(saved["material"]["cookies"], json!([]));
     assert!(saved["upstream_user_id"].is_null());
 }
@@ -1996,7 +1997,161 @@ async fn relogin_reports_oauth_start_stage_when_cpr_admin_denies_request() {
             &mut host,
         )
         .await;
-    assert_eq!(code, 502, "{body}");
+    assert_eq!(code, 424, "{body}");
     assert_eq!(body["error"]["code"], "admin_error");
     assert_eq!(body["error"]["details"]["stage"], "oauth_start");
+}
+
+#[tokio::test]
+async fn relogin_preserves_schema_version_2_on_cpr_3_65_and_auto_recovers_poisoned_v1() {
+    // 场景 A：已带 schema_version=2 的账号重登前绝不能被降级成 1
+    let mut host = FakeHost::new(&["acct_a"]);
+    host.cpr_expected_credential_schema = Some(2);
+    host.accounts[0]["credential_state"] = json!("expired");
+    host.saved_credentials.insert(
+        "acct_a".into(),
+        json!({
+            "name": "name-acct_a",
+            "authentication_kind": "oauth",
+            "material": {
+                "schema_version": 2,
+                "installation_id": "invalid-id-needs-repair",
+                "access_token": TOKEN,
+                "refresh_token": "secret-refresh-token",
+            },
+            "email": "acct_a@example.com",
+            "upstream_user_id": null,
+            "upstream_account_id": "chatgpt-acct_a",
+            "plan_type": "plus",
+            "has_refresh_token": true,
+            "access_token_expires_at_ms": 4_102_444_800_000_i64,
+            "next_refresh_at_ms": null,
+        }),
+    );
+
+    let mut peer = Peer::start(test_config()).await;
+    let (code, _) = peer
+        .api(
+            "POST",
+            "api/login/credentials",
+            "",
+            Some(json!({
+                "accountId": "acct_a",
+                "password": TEST_PASSWORD,
+                "totp": TEST_TOTP,
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200);
+
+    successful_oauth_replies(&mut host, "acct_a");
+    let (code, body) = peer
+        .api(
+            "POST",
+            "api/login/run",
+            "",
+            Some(json!({"accountId": "acct_a"})),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "relogin on schema_version=2 failed: {body}");
+    assert_eq!(
+        host.saved_credentials["acct_a"]["material"]["schema_version"],
+        2
+    );
+
+    // 场景 B：模拟已被旧版插件写坏成 schema_version=1 的账号，在 CPR 3.65+ 下自动自愈升级到 2 并完成重登
+    let mut host_v1 = FakeHost::new(&["acct_a"]);
+    host_v1.cpr_expected_credential_schema = Some(2);
+    host_v1.cpr_account_proxies.insert("acct_a".into(), None);
+    host_v1.accounts[0]["credential_state"] = json!("expired");
+    let mut peer_v1 = Peer::start(test_config()).await;
+    let (code, _) = peer_v1
+        .api(
+            "POST",
+            "api/login/credentials",
+            "",
+            Some(json!({
+                "accountId": "acct_a",
+                "password": TEST_PASSWORD,
+                "totp": TEST_TOTP,
+            })),
+            &mut host_v1,
+        )
+        .await;
+    assert_eq!(code, 200);
+    successful_oauth_replies(&mut host_v1, "acct_a");
+
+    let (code, body) = peer_v1
+        .api(
+            "POST",
+            "api/login/run",
+            "",
+            Some(json!({"accountId": "acct_a"})),
+            &mut host_v1,
+        )
+        .await;
+    assert_eq!(code, 200, "poisoned v1 recovery failed: {body}");
+    assert_eq!(
+        host_v1.cpr_oauth_starts.len(),
+        2,
+        "should retry oauth/start once after upgrading schema_version 1 -> 2"
+    );
+    assert_eq!(
+        host_v1.saved_credentials["acct_a"]["material"]["schema_version"],
+        2
+    );
+    // 升级 schema_version 使 revision 7 -> 8，直连后续请求使用新版本 8
+    assert!(!host_v1.seen_http.is_empty());
+    for req in &host_v1.seen_http {
+        assert_eq!(req.revision, 8);
+    }
+}
+
+#[tokio::test]
+async fn relogin_forwards_cpr_400_instead_of_502_when_oauth_start_rejects() {
+    let mut host = FakeHost::new(&["acct_a"]);
+    // 模拟不可通过 1<->2 恢复的凭据拒绝（例如 CPR 期望 99）
+    host.cpr_expected_credential_schema = Some(99);
+    let mut peer = Peer::start(test_config()).await;
+    let (code, _) = peer
+        .api(
+            "POST",
+            "api/login/credentials",
+            "",
+            Some(json!({
+                "accountId": "acct_a",
+                "password": TEST_PASSWORD,
+                "totp": TEST_TOTP,
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200);
+
+    let (code, body) = peer
+        .api(
+            "POST",
+            "api/login/run",
+            "",
+            Some(json!({"accountId": "acct_a"})),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 400, "must preserve 400 instead of 502: {body}");
+    assert_eq!(body["error"]["code"], "admin_error");
+    assert_eq!(body["error"]["details"]["stage"], "oauth_start");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("授权返回的凭据无效"),
+        "{body}"
+    );
+    // 重试失败后应还原回原 schema_version=1
+    assert_eq!(
+        host.saved_credentials["acct_a"]["material"]["schema_version"],
+        1
+    );
 }

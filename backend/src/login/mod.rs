@@ -26,7 +26,7 @@ use gateway_plugin_sdk::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::admin::Admin;
+use crate::admin::{Admin, AdminError, OAuthStartData};
 use crate::api::{self, ApiError};
 use crate::chatgpt::supported;
 use crate::clock::now_ms;
@@ -781,22 +781,16 @@ async fn handle_run_login(
     let progress_token = progress_guard.token;
 
     let admin = Admin::new(host);
-    if let Some(new_rev) = ensure_valid_installation_id(host, &acct, &identity)
-        .await
-        .map_err(|e| with_error_stage(e, "prepare_credential"))?
-    {
-        acct.credential_revision = new_rev;
-    }
     let start_name = if !acct.name.trim().is_empty() {
         acct.name.trim().to_owned()
     } else {
         email.clone()
     };
-    login.update_progress(account_id, progress_token, "prepare", "请求 CPR 授权链接");
-    let oauth_start = admin
-        .oauth_start_for_account(account_id, &start_name)
-        .await
-        .map_err(|msg| with_error_stage(ApiError::new(502, "admin_error", msg), "oauth_start"))?;
+    let oauth_start =
+        prepare_and_start_account_oauth(host, &admin, &mut acct, &identity, &start_name, || {
+            login.update_progress(account_id, progress_token, "prepare", "请求 CPR 授权链接");
+        })
+        .await?;
 
     login.update_progress(account_id, progress_token, "prepare", "读取账号出口");
     let egress = relogin_egress(host, &acct).await;
@@ -857,9 +851,7 @@ async fn handle_run_login(
             let completed = admin
                 .oauth_complete(&oauth_start.flow_id, &out.callback_url)
                 .await
-                .map_err(|msg| {
-                    with_error_stage(ApiError::new(502, "admin_error", msg), "exchange")
-                })?;
+                .map_err(|err| with_error_stage(admin_error_to_api(err), "exchange"))?;
             if completed.account_id != account_id {
                 return Err(with_error_stage(
                     ApiError::new(
@@ -967,11 +959,9 @@ async fn handle_oauth_start(
                 .to_ascii_lowercase()
         };
         let kind = account_kind(acct.plan_type.as_deref()).to_owned();
+        let mut acct = acct;
         let rec = load_record(host, account_id).await?.0;
         let (identity, _, _) = ensure_identity(&rec.identity);
-        ensure_valid_installation_id(host, &acct, &identity)
-            .await
-            .map_err(|e| with_error_stage(e, "prepare_credential"))?;
         let start_name = if !acct.name.trim().is_empty() {
             acct.name.trim().to_owned()
         } else if !email.is_empty() {
@@ -980,12 +970,9 @@ async fn handle_oauth_start(
             "openai-account".to_owned()
         };
         let admin = Admin::new(host);
-        let start = admin
-            .oauth_start_for_account(account_id, &start_name)
-            .await
-            .map_err(|msg| {
-                with_error_stage(ApiError::new(502, "admin_error", msg), "oauth_start")
-            })?;
+        let start =
+            prepare_and_start_account_oauth(host, &admin, &mut acct, &identity, &start_name, || {})
+                .await?;
         let params = authorize_params(&start.authorization_url);
         let state = params.state;
         let redirect_url = params
@@ -1030,7 +1017,7 @@ async fn handle_oauth_start(
     let start = admin
         .oauth_start(&email, proxy_id.as_deref())
         .await
-        .map_err(|msg| ApiError::new(502, "admin_error", msg))?;
+        .map_err(admin_error_to_api)?;
 
     // CPR 的链接是桌面登录入口，state 和 redirect_uri 在内层 authorize_url 里
     let params = authorize_params(&start.authorization_url);
@@ -1124,7 +1111,7 @@ async fn handle_oauth_complete(
         let completed = admin
             .oauth_complete(&pending.flow_id, &callback_url)
             .await
-            .map_err(|msg| ApiError::new(502, "admin_error", msg))?;
+            .map_err(admin_error_to_api)?;
         if completed.account_id != account_id {
             return Err(ApiError::new(
                 409,
@@ -1179,7 +1166,7 @@ async fn handle_oauth_complete(
     let completed = admin
         .oauth_complete(flow_id, &callback_url)
         .await
-        .map_err(|msg| ApiError::new(502, "admin_error", msg))?;
+        .map_err(admin_error_to_api)?;
 
     let created_acct = verify_imported_account(host, &completed.account_id, &pending.email).await?;
     let staged_key = staged_email_key(&pending.email, &pending.kind);
@@ -1389,7 +1376,7 @@ async fn handle_import(
     let oauth_start = admin
         .oauth_start(&email, outbound_proxy_id.as_deref())
         .await
-        .map_err(|msg| ApiError::new(502, "admin_error", msg))?;
+        .map_err(admin_error_to_api)?;
     let egress = outbound_proxy_id.map_or(Egress::Direct, |proxy_id| Egress::Proxy { proxy_id });
 
     let (identity, _, _) = ensure_identity(&staged_rec.identity);
@@ -1429,7 +1416,7 @@ async fn handle_import(
     let completed = admin
         .oauth_complete(&oauth_start.flow_id, &out.callback_url)
         .await
-        .map_err(|msg| ApiError::new(502, "admin_error", msg))?;
+        .map_err(admin_error_to_api)?;
 
     // 4. 完成后读新账号，核对邮箱，把明文密码/2FA 存到新账号 ID 下，并删掉 email:<邮箱>:<kind> 暂存记录
     let created_acct = verify_imported_account(host, &completed.account_id, &email).await?;
@@ -1606,10 +1593,7 @@ async fn validate_import_groups(
             "不能手动将导入账号加入插件自动维护的分组",
         ));
     }
-    let existing = admin
-        .groups()
-        .await
-        .map_err(|msg| ApiError::new(502, "admin_error", msg))?;
+    let existing = admin.groups_detailed().await.map_err(admin_error_to_api)?;
     if group_ids
         .iter()
         .any(|id| !existing.iter().any(|group| group.id == *id))
@@ -1797,23 +1781,34 @@ fn sanitize_cookies_field(material: &mut serde_json::Map<String, Value>) -> bool
     true
 }
 
+struct CredentialPrepOutcome {
+    new_revision: Option<u64>,
+    synthesized_schema: bool,
+}
+
 async fn ensure_valid_installation_id(
     host: &HostClient,
     acct: &AuthRuntimeAccount,
     identity: &Identity,
-) -> Result<Option<u64>, ApiError> {
+) -> Result<CredentialPrepOutcome, ApiError> {
+    let mut synthesized_schema = false;
     let saved = patch_credential_material(host, acct, |material| {
         let valid_id = material
             .get("installation_id")
             .and_then(Value::as_str)
             .is_some_and(is_uuid_v4);
-        let valid_schema = material.get("schema_version").and_then(Value::as_u64) == Some(1);
+        // 保留 CPR 既有的合法 schema_version（如 3.65+ 的 2、旧版的 1），绝不降级
+        let valid_schema = material
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| v >= 1);
         let cleaned_cookies = sanitize_cookies_field(material);
         if valid_id && valid_schema && !cleaned_cookies {
             return false;
         }
         if !valid_schema {
-            material.insert("schema_version".into(), json!(1));
+            synthesized_schema = true;
+            material.insert("schema_version".into(), json!(2));
         }
         if !valid_id {
             material.insert("installation_id".into(), json!(identity.device_id));
@@ -1822,7 +1817,121 @@ async fn ensure_valid_installation_id(
         true
     })
     .await?;
+    let new_revision = saved.map(|s| s.credential_revision);
+    Ok(CredentialPrepOutcome {
+        new_revision,
+        synthesized_schema: new_revision.is_some() && synthesized_schema,
+    })
+}
+
+async fn set_credential_schema_version(
+    host: &HostClient,
+    acct: &AuthRuntimeAccount,
+    version: u64,
+) -> Result<Option<u64>, ApiError> {
+    let saved = patch_credential_material(host, acct, |material| {
+        if material.get("schema_version").and_then(Value::as_u64) == Some(version) {
+            return false;
+        }
+        material.insert("schema_version".into(), json!(version));
+        true
+    })
+    .await?;
     Ok(saved.map(|s| s.credential_revision))
+}
+
+async fn retry_oauth_start_with_schema_probe(
+    host: &HostClient,
+    admin: &Admin<'_>,
+    acct: &mut AuthRuntimeAccount,
+    start_name: &str,
+    synthesized_schema: bool,
+    original_err: AdminError,
+) -> Result<OAuthStartData, ApiError> {
+    let current_schema = match host::credential(host, &acct.account_id).await {
+        Ok(cred) => cred
+            .facts
+            .material
+            .get("schema_version")
+            .and_then(Value::as_u64),
+        Err(_) => {
+            return Err(with_error_stage(
+                admin_error_to_api(original_err),
+                "oauth_start",
+            ));
+        }
+    };
+    let candidate = match current_schema {
+        // 旧版插件曾把账号写回 schema_version=1；在 CPR 3.65+ 上尝试升回 2 自愈
+        Some(1) => Some((1_u64, 2_u64)),
+        // 仅当本次刚为缺字段账号补了 schema_version=2 时，才兼容回退给旧版 CPR (schema_version=1)
+        Some(2) if synthesized_schema => Some((2_u64, 1_u64)),
+        _ => None,
+    };
+    let Some((from_ver, to_ver)) = candidate else {
+        return Err(with_error_stage(
+            admin_error_to_api(original_err),
+            "oauth_start",
+        ));
+    };
+    match set_credential_schema_version(host, acct, to_ver).await {
+        Ok(Some(new_rev)) => acct.credential_revision = new_rev,
+        Ok(None) => {}
+        Err(_) => {
+            return Err(with_error_stage(
+                admin_error_to_api(original_err),
+                "oauth_start",
+            ));
+        }
+    }
+    match admin
+        .oauth_start_for_account(&acct.account_id, start_name)
+        .await
+    {
+        Ok(start) => Ok(start),
+        Err(retry_err) => {
+            let _ = set_credential_schema_version(host, acct, from_ver).await;
+            Err(with_error_stage(
+                admin_error_to_api(retry_err),
+                "oauth_start",
+            ))
+        }
+    }
+}
+
+async fn prepare_and_start_account_oauth(
+    host: &HostClient,
+    admin: &Admin<'_>,
+    acct: &mut AuthRuntimeAccount,
+    identity: &Identity,
+    start_name: &str,
+    on_oauth_start: impl FnOnce(),
+) -> Result<OAuthStartData, ApiError> {
+    let prep = ensure_valid_installation_id(host, acct, identity)
+        .await
+        .map_err(|e| with_error_stage(e, "prepare_credential"))?;
+    if let Some(new_rev) = prep.new_revision {
+        acct.credential_revision = new_rev;
+    }
+    on_oauth_start();
+    match admin
+        .oauth_start_for_account(&acct.account_id, start_name)
+        .await
+    {
+        Ok(start) => Ok(start),
+        Err(err) if err.status == Some(400) => {
+            retry_oauth_start_with_schema_probe(
+                host,
+                admin,
+                acct,
+                start_name,
+                prep.synthesized_schema,
+                err,
+            )
+            .await
+        }
+        Err(err) => Err(with_error_stage(admin_error_to_api(err), "oauth_start")),
+    }
 }
 
 async fn clear_stale_cookies(host: &HostClient, acct: &AuthRuntimeAccount) -> Result<(), ApiError> {
@@ -2325,6 +2434,10 @@ fn with_error_stage(mut err: ApiError, stage: &'static str) -> ApiError {
     err
 }
 
+fn admin_error_to_api(err: AdminError) -> ApiError {
+    ApiError::new(err.plugin_status(), "admin_error", err.message)
+}
+
 fn login_error_to_api(err: &LoginError) -> ApiError {
     let status = match err.code {
         "email_missing"
@@ -2334,7 +2447,6 @@ fn login_error_to_api(err: &LoginError) -> ApiError {
         | "invalid_callback"
         | "invalid_redirect" => 400,
         "password_rejected" | "totp_rejected" | "login_rejected" => 401,
-        "mfa_issue_failed" => 502,
         "login_forbidden" | "browser_challenge" => 403,
         "already_in_source"
         | "workspace_ambiguous"
@@ -2347,8 +2459,9 @@ fn login_error_to_api(err: &LoginError) -> ApiError {
         | "proxy_unavailable"
         | "credential_changed" => 409,
         "rate_limited" => 429,
-        "network_timeout" => 504,
-        _ => 502,
+        // 避免返回 502/504 被反代或 Cloudflare 边缘替换为通用错误页而吞掉结构化报错
+        "mfa_issue_failed" | "network_timeout" => 424,
+        _ => 424,
     };
     let api = ApiError::new(status, err.code, err.message.clone());
     let mut details = json!({ "stage": err.stage });

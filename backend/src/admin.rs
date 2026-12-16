@@ -6,7 +6,7 @@
 //! 管理接口经 `host.http.dispatch` 发给宿主自己的路由：只传相对路径，宿主给子请求注入插件身份，
 //! 不需要管理 API Key，也不出本机网络。
 
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt};
 
 use gateway_plugin_sdk::{
     call::middleware::{MiddlewareHeader, http::Version},
@@ -201,6 +201,35 @@ fn one_line(s: &str, max_chars: usize) -> String {
     collapsed.chars().take(max_chars).collect()
 }
 
+/// CPR 管理接口调用失败，保留宿主返回的 HTTP 状态码以便区分 4xx 与网关故障
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminError {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl AdminError {
+    #[must_use]
+    pub const fn new(status: Option<u16>, message: String) -> Self {
+        Self { status, message }
+    }
+
+    /// 映射到可安全透传过反代/Cloudflare 的 HTTP 状态码，避免把业务拒绝或管理失败包成 502
+    #[must_use]
+    pub const fn plugin_status(&self) -> u16 {
+        match self.status {
+            Some(s @ (400 | 404 | 409 | 422 | 429)) => s,
+            _ => 424,
+        }
+    }
+}
+
+impl fmt::Display for AdminError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 pub struct Admin<'a> {
     host: &'a HostClient,
 }
@@ -218,6 +247,18 @@ impl<'a> Admin<'a> {
         query: &str,
         body: Option<Value>,
     ) -> Result<T, String> {
+        self.call_detailed(method, path, query, body)
+            .await
+            .map_err(|e| e.message)
+    }
+
+    async fn call_detailed<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        body: Option<Value>,
+    ) -> Result<T, AdminError> {
         let mut headers = vec![MiddlewareHeader {
             name: "accept".to_owned(),
             value: b"application/json".to_vec(),
@@ -229,7 +270,8 @@ impl<'a> Admin<'a> {
                     value: b"application/json".to_vec(),
                 });
                 HttpBody::from_bytes(
-                    serde_json::to_vec(&body).map_err(|_| "请求编码失败".to_owned())?,
+                    serde_json::to_vec(&body)
+                        .map_err(|_| AdminError::new(None, "请求编码失败".to_owned()))?,
                 )
             }
             None => HttpBody::empty(),
@@ -251,7 +293,12 @@ impl<'a> Admin<'a> {
                 body,
             })
             .await
-            .map_err(|_| "调不通 CPR 管理接口，请确认 CPR 版本支持插件调用管理接口".to_owned())?;
+            .map_err(|_| {
+                AdminError::new(
+                    None,
+                    "调不通 CPR 管理接口，请确认 CPR 版本支持插件调用管理接口".to_owned(),
+                )
+            })?;
         let status = response.status;
         let mut bytes = Vec::new();
         loop {
@@ -259,29 +306,51 @@ impl<'a> Admin<'a> {
                 Ok(Some(HttpFrame::Data(chunk))) => {
                     if bytes.len() + chunk.len() > MAX_BODY {
                         let _ = response.body.close().await;
-                        return Err("CPR 管理接口的响应太大".into());
+                        return Err(AdminError::new(
+                            Some(status),
+                            "CPR 管理接口的响应太大".into(),
+                        ));
                     }
                     bytes.extend(chunk);
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => break,
-                Err(_) => return Err("读取 CPR 管理接口的响应失败".into()),
+                Err(_) => {
+                    return Err(AdminError::new(
+                        Some(status),
+                        "读取 CPR 管理接口的响应失败".into(),
+                    ));
+                }
             }
         }
         if matches!(status, 401 | 403) {
-            return Err("CPR 拒绝了插件调用管理接口（没有权限）".into());
-        }
-        let envelope: Envelope = serde_json::from_slice(&bytes)
-            .map_err(|_| format!("CPR 管理接口返回了无效响应（HTTP {status}）"))?;
-        // 成功时业务码是 200（创建时 HTTP 201）
-        if !(200..300).contains(&status) || envelope.code.as_u64() != Some(200) {
-            return Err(format!(
-                "CPR 管理接口拒绝了请求（HTTP {status}）：{}",
-                one_line(&envelope.message, 200)
+            return Err(AdminError::new(
+                Some(status),
+                "CPR 拒绝了插件调用管理接口（没有权限）".into(),
             ));
         }
-        serde_json::from_value(envelope.data)
-            .map_err(|_| "CPR 管理接口的响应格式和预期不同，可能是 CPR 版本不兼容".to_owned())
+        let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| {
+            AdminError::new(
+                Some(status),
+                format!("CPR 管理接口返回了无效响应（HTTP {status}）"),
+            )
+        })?;
+        // 成功时业务码是 200（创建时 HTTP 201）
+        if !(200..300).contains(&status) || envelope.code.as_u64() != Some(200) {
+            return Err(AdminError::new(
+                Some(status),
+                format!(
+                    "CPR 管理接口拒绝了请求（HTTP {status}）：{}",
+                    one_line(&envelope.message, 200)
+                ),
+            ));
+        }
+        serde_json::from_value(envelope.data).map_err(|_| {
+            AdminError::new(
+                Some(status),
+                "CPR 管理接口的响应格式和预期不同，可能是 CPR 版本不兼容".to_owned(),
+            )
+        })
     }
 
     /// 账号绑定的已保存代理 ID（`GET /api/admin/accounts/detail`，只读本地记录）
@@ -323,17 +392,25 @@ impl<'a> Admin<'a> {
     /// # Errors
     /// 管理接口失败或分组太多时返回原因
     pub async fn groups(&self) -> Result<Vec<AccountGroupRef>, String> {
+        self.groups_detailed().await.map_err(|e| e.message)
+    }
+
+    /// CPR 里的全部账号分组（保留宿主 HTTP 状态码）
+    ///
+    /// # Errors
+    /// 管理接口失败或分组太多时返回状态码与原因
+    pub async fn groups_detailed(&self) -> Result<Vec<AccountGroupRef>, AdminError> {
         let mut out = Vec::new();
         for page in 1..=MAX_PAGES {
             let query = format!("page={page}&pageSize={PAGE_SIZE}");
-            let p: Page<AccountGroupRef> = self.call("GET", GROUPS, &query, None).await?;
+            let p: Page<AccountGroupRef> = self.call_detailed("GET", GROUPS, &query, None).await?;
             let n = p.items.len();
             out.extend(p.items);
             if n < PAGE_SIZE as usize || page >= p.page.total_pages {
                 return Ok(out);
             }
         }
-        Err("CPR 里的分组太多，读不完".into())
+        Err(AdminError::new(None, "CPR 里的分组太多，读不完".into()))
     }
 
     /// 批量更新账号的代理绑定、启停状态、分组成员和（或）调度权重（`POST /api/admin/accounts/batch-update`）
@@ -390,13 +467,13 @@ impl<'a> Admin<'a> {
     /// CPR 将空 `outboundProxyId` 解析为明确直连。
     ///
     /// # Errors
-    /// 管理接口失败时返回原因
+    /// 管理接口失败时返回状态码与原因
     pub async fn oauth_start(
         &self,
         email: &str,
         outbound_proxy_id: Option<&str>,
-    ) -> Result<OAuthStartData, String> {
-        self.call(
+    ) -> Result<OAuthStartData, AdminError> {
+        self.call_detailed(
             "POST",
             OAUTH_START,
             "",
@@ -412,13 +489,13 @@ impl<'a> Admin<'a> {
     /// 针对已有 OpenAI 账号发起 CPR 重新授权，由 CPR 构造官方 Codex OAuth 授权地址
     ///
     /// # Errors
-    /// 管理接口失败时返回原因
+    /// 管理接口失败时返回状态码与原因
     pub async fn oauth_start_for_account(
         &self,
         account_id: &str,
         name: &str,
-    ) -> Result<OAuthStartData, String> {
-        self.call(
+    ) -> Result<OAuthStartData, AdminError> {
+        self.call_detailed(
             "POST",
             OAUTH_START,
             "",
@@ -434,13 +511,13 @@ impl<'a> Admin<'a> {
     /// 提交回调链接，由 CPR 自己用已绑定的代理完成换码并建好账号
     ///
     /// # Errors
-    /// 管理接口失败时返回原因
+    /// 管理接口失败时返回状态码与原因
     pub async fn oauth_complete(
         &self,
         flow_id: &str,
         callback_url: &str,
-    ) -> Result<OAuthCompleteData, String> {
-        self.call(
+    ) -> Result<OAuthCompleteData, AdminError> {
+        self.call_detailed(
             "POST",
             OAUTH_COMPLETE,
             "",
