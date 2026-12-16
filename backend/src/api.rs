@@ -63,10 +63,35 @@ impl ApiError {
 
 impl From<PluginFault> for ApiError {
     fn from(error: PluginFault) -> Self {
+        let message = error.message.trim();
         match error.code {
-            ErrorCode::Conflict => Self::new(409, "conflict", "记录刚被修改过，请重试"),
-            ErrorCode::Rejected => Self::new(404, "not_found", "账号不存在"),
-            _ => Self::new(502, "host_callback", "宿主操作未完成，请稍后重试"),
+            ErrorCode::Conflict => Self::new(
+                409,
+                "conflict",
+                if message.is_empty() {
+                    "记录刚被修改过，请重试"
+                } else {
+                    message
+                },
+            ),
+            ErrorCode::Rejected => Self::new(
+                404,
+                "not_found",
+                if message.is_empty() {
+                    "账号不存在"
+                } else {
+                    message
+                },
+            ),
+            _ => Self::new(
+                502,
+                "host_callback",
+                if message.is_empty() {
+                    "宿主操作未完成，请稍后重试"
+                } else {
+                    message
+                },
+            ),
         }
     }
 }

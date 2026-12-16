@@ -272,9 +272,11 @@ export const LOGIN_STAGE_STEPS = [
   { key: 'save', label: '写回 CPR' },
 ] as const
 
-const STAGE_LABEL_MAP: Record<string, string> = Object.fromEntries(
-  LOGIN_STAGE_STEPS.map(s => [s.key, s.label]),
-)
+const STAGE_LABEL_MAP: Record<string, string> = {
+  ...Object.fromEntries(LOGIN_STAGE_STEPS.map(s => [s.key, s.label])),
+  prepare_credential: '检查凭据',
+  oauth_start: '请求 CPR 授权',
+}
 
 export function loginStageLabel(stage?: string | null): string {
   if (!stage)
@@ -285,6 +287,49 @@ export function loginStageLabel(stage?: string | null): string {
 export function extractLoginStage(details: unknown): string {
   const stage = (details as { stage?: unknown } | undefined)?.stage
   return typeof stage === 'string' ? stage : ''
+}
+
+export interface ReloginErrorSummary {
+  errorCode: string
+  errorStage: string
+  rawMessage: string
+  errorMessage: string
+  choices: LoginChoice[]
+}
+
+/** 整理免输重登失败信息：区分插件返回的结构化阶段错误与宿主/网关直接拒答的错误 */
+export function resolveReloginError(
+  err: unknown,
+  polledStage: string,
+): ReloginErrorSummary {
+  if (
+    err instanceof Error
+    && typeof (err as { status?: unknown }).status === 'number'
+    && typeof (err as { code?: unknown }).code === 'string'
+  ) {
+    const apiErr = err as Error & { status: number, code: string, details?: unknown }
+    const stage = extractLoginStage(apiErr.details)
+    const rawMessage = apiErr.message
+    const errorStage = stage || (apiErr.code ? polledStage : '')
+    return {
+      errorCode: apiErr.code,
+      errorStage,
+      rawMessage,
+      errorMessage: formatLoginError(apiErr.code, apiErr.message),
+      choices: loginChoices(apiErr.details),
+    }
+  }
+  const rawMessage = (err as Error)?.message?.trim() || '重登失败，未返回具体错误原因'
+  const errorMessage = rawMessage === '上游服务请求失败'
+    ? '上游服务请求失败（CPR 宿主或网关返回 502，未拿到插件响应，请查看 CPR 服务端或反向代理日志）'
+    : rawMessage
+  return {
+    errorCode: '',
+    errorStage: '',
+    rawMessage,
+    errorMessage,
+    choices: [],
+  }
 }
 
 /** 校验导入页面当前已选中的分组是否有效且非插件自动维护分组 */

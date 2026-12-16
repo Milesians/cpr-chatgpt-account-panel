@@ -12,8 +12,10 @@ import {
   needsManualOAuth,
   resolveImportAction,
   resolveLoginMainAction,
+  resolveReloginError,
   validateSelectedImportGroups,
 } from '../src/login/helpers.ts'
+import { ApiError } from '../src/api.ts'
 
 test('maps login error codes and detects manual OAuth fallback conditions', () => {
   assert.equal(errorCodeLabel('browser_challenge'), '需浏览器验证（Cloudflare）')
@@ -187,10 +189,32 @@ test('reads login stage from error details and maps stage labels', () => {
 
   assert.equal(loginStageLabel(''), '')
   assert.equal(loginStageLabel('prepare'), '读取出口')
+  assert.equal(loginStageLabel('prepare_credential'), '检查凭据')
+  assert.equal(loginStageLabel('oauth_start'), '请求 CPR 授权')
   assert.equal(loginStageLabel('password'), '验证密码')
   assert.equal(loginStageLabel('totp'), '验证 2FA')
   assert.equal(loginStageLabel('save'), '写回 CPR')
   assert.equal(loginStageLabel('custom_step'), 'custom_step')
+
+  const staged = resolveReloginError(
+    new ApiError('CPR 管理接口拒绝了请求', 502, 'admin_error', { stage: 'oauth_start' }),
+    'prepare',
+  )
+  assert.equal(staged.errorStage, 'oauth_start')
+  assert.equal(staged.errorCode, 'admin_error')
+  assert.match(staged.errorMessage, /CPR 管理接口调用失败/)
+
+  const cprGatewayApiErr = resolveReloginError(
+    new ApiError('CPR：上游服务请求失败（HTTP 502 · 50201）', 502, ''),
+    'prepare',
+  )
+  assert.equal(cprGatewayApiErr.errorStage, '')
+  assert.equal(cprGatewayApiErr.errorMessage, 'CPR：上游服务请求失败（HTTP 502 · 50201）')
+
+  const bridgeRejected = resolveReloginError(new Error('上游服务请求失败'), 'prepare')
+  assert.equal(bridgeRejected.errorStage, '')
+  assert.equal(bridgeRejected.rawMessage, '上游服务请求失败')
+  assert.match(bridgeRejected.errorMessage, /CPR 宿主或网关返回 502/)
 })
 
 test('validates selected import groups and formats import success summaries', () => {

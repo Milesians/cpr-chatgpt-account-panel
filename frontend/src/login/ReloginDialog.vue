@@ -7,12 +7,10 @@ import { ApiError } from '../api'
 import { dateTime, formatPlanName } from '../format'
 import { loginApi } from './client'
 import {
-  extractLoginStage,
-  formatLoginError,
   LOGIN_STAGE_STEPS,
-  loginChoices,
   loginStageLabel,
   needsManualOAuth,
+  resolveReloginError,
 } from './helpers'
 
 export interface ReloginTarget {
@@ -229,26 +227,18 @@ async function runOne(item: ReloginItem, seq: number, choice?: LoginChoice) {
       return
     item.state = 'failed'
     item.finishedAtMs = Date.now()
-    let rawMessage = ''
-    if (e instanceof ApiError) {
-      item.errorCode = e.code
-      item.errorStage = extractLoginStage(e.details) || item.stage
-      rawMessage = e.message
-      item.errorMessage = formatLoginError(e.code, e.message)
-      item.choices = loginChoices(e.details)
-    }
-    else {
-      item.errorCode = ''
-      item.errorStage = item.stage
-      rawMessage = (e as Error)?.message?.trim() || '重登失败，未返回具体错误原因'
-      item.errorMessage = rawMessage
-      item.choices = []
-    }
+    const summary = e instanceof ApiError
+      ? resolveReloginError(e, item.stage)
+      : resolveReloginError(e, '')
+    item.errorCode = summary.errorCode
+    item.errorStage = summary.errorStage
+    item.errorMessage = summary.errorMessage
+    item.choices = summary.choices
     emit('failed', {
       accountId: item.target.id,
       code: item.errorCode ?? '',
       message: item.errorMessage,
-      rawMessage,
+      rawMessage: summary.rawMessage,
       stage: item.errorStage ?? '',
       choices: item.choices ?? [],
     })

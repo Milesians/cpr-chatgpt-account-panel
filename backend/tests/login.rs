@@ -1879,3 +1879,124 @@ async fn browser_login_saves_groups_credentials_and_auto_login() {
     assert_eq!(stored["totp"], TEST_TOTP);
     assert_eq!(stored["autoLoginEnabled"], true);
 }
+
+#[tokio::test]
+async fn relogin_on_errored_direct_account_refreshes_revision_after_credential_repair() {
+    let mut host = FakeHost::new(&["acct_a"]);
+    // 模拟之前出错的直连账号：凭据处于 expired、没有绑代理、缺少 schema_version/installation_id、
+    // 带着无效 cookie 且可选字段是空字符串（旧版本曾写入），且本地记录里残留 lastError
+    host.cpr_account_proxies.insert("acct_a".into(), None);
+    host.accounts[0]["credential_state"] = json!("expired");
+    host.saved_credentials.insert(
+        "acct_a".into(),
+        json!({
+            "name": "name-acct_a",
+            "authentication_kind": "oauth",
+            "material": {
+                "access_token": TOKEN,
+                "refresh_token": "secret-refresh-token",
+                "cookies": [
+                    {"name": "", "value": "broken"},
+                    {"name": "valid_cookie", "value": "v1", "domain": "chatgpt.com", "path": "/", "host_only": false, "secure": true}
+                ]
+            },
+            "email": "  ",
+            "upstream_user_id": "",
+            "upstream_account_id": "",
+            "plan_type": "",
+            "has_refresh_token": true,
+            "access_token_expires_at_ms": 4_102_444_800_000_i64,
+            "next_refresh_at_ms": null,
+        }),
+    );
+
+    let mut peer = Peer::start(test_config()).await;
+    let (code, _) = peer
+        .api(
+            "POST",
+            "api/login/credentials",
+            "",
+            Some(json!({
+                "accountId": "acct_a",
+                "password": TEST_PASSWORD,
+                "totp": TEST_TOTP,
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200);
+
+    // 写入历史登录错误，确保不影响后续重登并在成功后清空
+    let mut rec = host.get("login", "acct_a").unwrap().clone();
+    rec["lastError"] = json!({
+        "stage": "connect",
+        "code": "network",
+        "message": "previous failure",
+        "atMs": 1_700_000_000_000_i64
+    });
+    host.state
+        .insert(("login".into(), "acct_a".into()), (rec, 2));
+
+    successful_oauth_replies(&mut host, "acct_a");
+
+    let (code, body) = peer
+        .api(
+            "POST",
+            "api/login/run",
+            "",
+            Some(json!({"accountId": "acct_a"})),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200, "relogin failed: {body}");
+    assert_eq!(body["ok"], true);
+    assert!(body["account"]["lastError"].is_null());
+
+    // 关键回归断言：ensure_valid_installation_id 会使凭据版本 7 -> 8，
+    // 直连账号后续通过 host.http.account 发登录请求时必须使用新版本 8，而不是陈旧的版本 7
+    assert!(!host.seen_http.is_empty());
+    for req in &host.seen_http {
+        assert_eq!(req.account_id, "acct_a");
+        assert_eq!(req.revision, 8);
+    }
+
+    // 写回 CPR 的元数据中，空字符串已规范化为 None，且残留 cookie 已在登录后清零
+    let saved = host.saved_credentials.get("acct_a").unwrap();
+    assert_eq!(saved["material"]["schema_version"], 1);
+    assert_eq!(saved["material"]["cookies"], json!([]));
+    assert!(saved["upstream_user_id"].is_null());
+}
+
+#[tokio::test]
+async fn relogin_reports_oauth_start_stage_when_cpr_admin_denies_request() {
+    let mut host = FakeHost::new(&["acct_a"]);
+    let mut peer = Peer::start(test_config()).await;
+    let (code, _) = peer
+        .api(
+            "POST",
+            "api/login/credentials",
+            "",
+            Some(json!({
+                "accountId": "acct_a",
+                "password": TEST_PASSWORD,
+                "totp": TEST_TOTP,
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200);
+
+    host.cpr_admin_denied = true;
+    let (code, body) = peer
+        .api(
+            "POST",
+            "api/login/run",
+            "",
+            Some(json!({"accountId": "acct_a"})),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 502, "{body}");
+    assert_eq!(body["error"]["code"], "admin_error");
+    assert_eq!(body["error"]["details"]["stage"], "oauth_start");
+}
