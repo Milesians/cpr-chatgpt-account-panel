@@ -353,6 +353,111 @@ async fn first_billing_page_checks_subscription_even_when_bill_is_paid_or_forbid
 }
 
 #[tokio::test]
+async fn querying_subscription_or_billing_after_paying_updates_status_dates_and_grace() {
+    let mut host = FakeHost::new(&["acct_a"]);
+    // 1. 支付前：账单待支付、处于宽限期
+    host.http.extend([
+        ok(json!({
+            "transactions": [{
+                "id": "in_due",
+                "created_at": "2026-11-01T00:00:00Z",
+                "amount": 2000,
+                "currency": "usd",
+                "status": "open",
+                "type": "invoice"
+            }],
+            "next_cursor": ""
+        })),
+        ok(json!({
+            "account_id": "chatgpt-acct_a",
+            "plan_type": "plus",
+            "is_active": true,
+            "is_delinquent": true,
+            "active_until": "2026-11-01T00:00:00Z",
+            "will_renew": true,
+            "became_delinquent_timestamp": 1_899_900_000,
+            "grace_period_end_timestamp": 1_900_000_000
+        })),
+    ]);
+    let mut peer = Peer::start(json!({})).await;
+    let (code, before) = peer
+        .api("GET", "api/billing", "id=acct_a", None, &mut host)
+        .await;
+    assert_eq!(code, 200, "{before}");
+    assert_eq!(before["payment"]["status"], "open");
+    assert_eq!(before["payment"]["subscription_status"], "past_due");
+    assert_eq!(before["payment"]["grace_ends_at_ms"], 1_900_000_000_000_i64);
+
+    // 2. 支付后通过「查订阅」刷新：上游订阅返回 active + is_delinquent=false（即便仍带未来宽限期时间戳），
+    //    且账号原先处于待支付/宽限期，应自动顺带同步最新账单并清掉宽限期，同时更新账单日与续费日
+    host.http.extend([
+        ok(json!({
+            "account_id": "chatgpt-acct_a",
+            "plan_type": "plus",
+            "is_active": true,
+            "is_delinquent": false,
+            "active_until": "2026-12-01T00:00:00Z",
+            "will_renew": true,
+            "grace_period_end_timestamp": 1_900_000_000
+        })),
+        ok(json!({
+            "transactions": [
+                {
+                    "id": "in_paid",
+                    "created_at": "2026-11-02T00:00:00Z",
+                    "amount": 2000,
+                    "currency": "usd",
+                    "status": "paid",
+                    "type": "invoice"
+                },
+                {
+                    "id": "in_due",
+                    "created_at": "2026-11-01T00:00:00Z",
+                    "amount": 2000,
+                    "currency": "usd",
+                    "status": "open",
+                    "type": "invoice"
+                }
+            ],
+            "next_cursor": ""
+        })),
+    ]);
+    let (code, after_sub) = peer
+        .api("GET", "api/subscription", "id=acct_a", None, &mut host)
+        .await;
+    assert_eq!(code, 200, "{after_sub}");
+    assert_eq!(after_sub["payment"]["status"], "paid");
+    assert_eq!(after_sub["payment"]["created_at_ms"], 1_793_577_600_000_i64);
+    assert_eq!(after_sub["payment"]["subscription_status"], "active");
+    assert_eq!(
+        after_sub["payment"]["subscription_expires_at_ms"],
+        1_796_083_200_000_i64
+    );
+    assert!(after_sub["payment"].get("grace_ends_at_ms").is_none());
+    let saved = host.get("payments", "acct_a").unwrap();
+    assert_eq!(saved["status"], "paid");
+    assert!(saved.get("grace_ends_at_ms").is_none());
+    assert_eq!(saved["created_at_ms"], 1_793_577_600_000_i64);
+
+    // 3. 当账单已付、无宽限期且到期日未变化时，再次「查订阅」只发 1 个订阅请求不冗余查账单
+    host.http.push_back(ok(json!({
+        "account_id": "chatgpt-acct_a",
+        "plan_type": "plus",
+        "is_active": true,
+        "is_delinquent": false,
+        "active_until": "2026-12-01T00:00:00Z",
+        "will_renew": true
+    })));
+    let prev_calls = host.seen_http.len();
+    let (code, steady) = peer
+        .api("GET", "api/subscription", "id=acct_a", None, &mut host)
+        .await;
+    assert_eq!(code, 200, "{steady}");
+    assert_eq!(host.seen_http.len(), prev_calls + 1);
+    assert_eq!(steady["payment"]["status"], "paid");
+}
+
+#[tokio::test]
 async fn challenge_pages_and_bad_input_are_reported() {
     let mut host = FakeHost::new(&["acct_a"]);
     host.http.push_back(support::HttpReply {

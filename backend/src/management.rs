@@ -689,9 +689,23 @@ async fn read_usage(host: &HostClient, id: &str, days: u32) -> Result<Value, Api
 
 async fn read_subscription(host: &HostClient, id: &str) -> Result<Value, ApiError> {
     let session = Session::open(host, id).await?;
-    let sub = billing::subscription(&session).await?;
+    let mut sub = billing::subscription(&session).await?;
     let existing = store::payment(host, id).await.ok().flatten();
-    let payment = LastPayment::with_subscription(existing, &sub);
+    let payment = if existing
+        .as_ref()
+        .is_some_and(|p| p.needs_billing_sync(&sub))
+    {
+        match billing::history_page(&session, "").await {
+            Ok(mut hist) => {
+                billing::clear_stale_grace_if_paid(&mut sub, &hist.transactions);
+                hist.subscription = Some(sub.clone());
+                LastPayment::of(&hist).unwrap_or_else(|| LastPayment::from_subscription(&sub))
+            }
+            Err(_) => LastPayment::with_subscription(existing, &sub),
+        }
+    } else {
+        LastPayment::with_subscription(existing, &sub)
+    };
     let _ = store::save_payment(host, id, &payment).await;
     Ok(json!({"subscription": sub, "payment": payment}))
 }

@@ -190,9 +190,10 @@ pub fn parse_subscription(body: &[u8], workspace: &str, now: i64) -> Result<Subs
     };
     let raw_grace = moment(v.get("grace_period_end_timestamp"))
         .or_else(|| moment(v.get("grace_period_ends_at")));
-    // 已恢复有效且未逾期时，忽略早已过去的旧宽限期时间戳；仍在宽限期内或仍标记逾期时保留
-    let grace_ends_at_ms =
-        raw_grace.filter(|&g| status == "past_due" || delinquent != Some(false) || g > now);
+    // 仅当仍在逾期，或上游未明确给出 is_delinquent=false 且宽限期在未来时保留；
+    // 只要明确 is_delinquent=false，即使保留了旧宽限期时间戳也视为已恢复
+    let grace_ends_at_ms = raw_grace
+        .filter(|&g| status == "past_due" || (delinquent.is_none() && status != "free" && g > now));
     let delinquent_since_ms = moment(v.get("became_delinquent_timestamp"))
         .or_else(|| moment(v.get("delinquent_since")))
         .filter(|_| status == "past_due" || grace_ends_at_ms.is_some());
@@ -314,7 +315,11 @@ pub async fn subscription(session: &Session<'_>) -> Result<Subscription, Problem
     Ok(sub)
 }
 
-async fn history_page(session: &Session<'_>, cursor: &str) -> Result<History, Problem> {
+/// 查第一页账单记录（不顺带查订阅）
+///
+/// # Errors
+/// 游标或账号无效、上游拒绝或账单字段无法识别时返回错误
+pub async fn history_page(session: &Session<'_>, cursor: &str) -> Result<History, Problem> {
     let mut path = format!(
         "/backend-api/payments/transaction-history?account_id={}&limit=20",
         encode(&session.workspace)
@@ -363,7 +368,8 @@ pub async fn history(session: &Session<'_>, cursor: &str) -> Result<History, Pro
     };
 
     match (hist, sub) {
-        (Ok(mut h), Ok(s)) => {
+        (Ok(mut h), Ok(mut s)) => {
+            clear_stale_grace_if_paid(&mut s, &h.transactions);
             h.subscription = Some(s);
             Ok(h)
         }
@@ -383,10 +389,27 @@ pub async fn history(session: &Session<'_>, cursor: &str) -> Result<History, Pro
     }
 }
 
-/// 一页里最新的一笔
+/// 若订阅已为 `active` 且最新账单已结清，去掉未下发 `is_delinquent=false` 时残留的宽限期标记
+pub fn clear_stale_grace_if_paid(sub: &mut Subscription, rows: &[Transaction]) {
+    if sub.status == "active" && newest(rows).is_some_and(|t| issue(&t.status).is_none()) {
+        sub.grace_ends_at_ms = None;
+        sub.delinquent_since_ms = None;
+    }
+}
+
+/// 一页里最新的一笔；同一时间戳优先已结清账单，再取列表更靠前者
 #[must_use]
 pub fn newest(rows: &[Transaction]) -> Option<&Transaction> {
-    rows.iter().max_by_key(|t| t.created_at_ms)
+    rows.iter()
+        .enumerate()
+        .max_by_key(|(idx, t)| {
+            (
+                t.created_at_ms,
+                issue(&t.status).is_none(),
+                std::cmp::Reverse(*idx),
+            )
+        })
+        .map(|(_, t)| t)
 }
 
 /// 列表上记下的最近一笔支付与订阅宽限期（不含发票链接和凭据）
@@ -466,10 +489,21 @@ impl LastPayment {
     pub fn with_subscription(existing: Option<Self>, s: &Subscription) -> Self {
         match existing {
             Some(mut p) => {
+                let recovered_without_bill = s.status == "active"
+                    && s.grace_ends_at_ms.is_none()
+                    && issue(&p.status).is_some()
+                    && (p.subscription_status.as_deref() == Some("past_due")
+                        || p.grace_ends_at_ms.is_some()
+                        || p.subscription_expires_at_ms != s.expires_at_ms);
                 if p.plan.is_empty() {
                     p.plan.clone_from(&s.plan_type);
                 }
                 if p.created_at_ms.is_none() {
+                    p.status.clone_from(&s.status);
+                } else if recovered_without_bill {
+                    p.created_at_ms = None;
+                    p.amount = None;
+                    p.currency.clear();
                     p.status.clone_from(&s.status);
                 }
                 p.checked_at_ms = s.checked_at_ms;
@@ -483,6 +517,16 @@ impl LastPayment {
             }
             None => Self::from_subscription(s),
         }
+    }
+
+    /// 仅查订阅后是否需要顺带同步最新账单（如先前待支付/扣款失败、宽限期恢复，或到期日发生变化）
+    #[must_use]
+    pub fn needs_billing_sync(&self, sub: &Subscription) -> bool {
+        issue(&self.status).is_some()
+            || self.grace_ends_at_ms.is_some()
+            || self.subscription_status.as_deref() == Some("past_due")
+            || (self.created_at_ms.is_some()
+                && self.subscription_expires_at_ms != sub.expires_at_ms)
     }
 
     /// 查询账单成功但订阅读不到时，保留最近一次可用的订阅信息。
@@ -532,7 +576,7 @@ mod tests {
             p(r#"{"plan_type":"plus","grace_period_end_timestamp":"soon"}"#).grace_ends_at_ms,
             None
         );
-        // 已恢复有效且未逾期时，早已过去的宽限期时间戳不再算宽限期；未来的仍保留
+        // 明确 is_delinquent=false 时，即使保留了旧宽限期时间戳也视为已恢复；未给出 is_delinquent 且在未来时仍保留
         assert_eq!(
             p(r#"{"plan_type":"plus","is_active":true,"is_delinquent":false,"grace_period_end_timestamp":1700000000}"#)
                 .grace_ends_at_ms,
@@ -540,6 +584,11 @@ mod tests {
         );
         assert_eq!(
             p(r#"{"plan_type":"plus","is_active":true,"is_delinquent":false,"grace_period_end_timestamp":1900000000000}"#)
+                .grace_ends_at_ms,
+            None
+        );
+        assert_eq!(
+            p(r#"{"plan_type":"plus","is_active":true,"grace_period_end_timestamp":1900000000000}"#)
                 .grace_ends_at_ms,
             Some(1_900_000_000_000)
         );
@@ -649,6 +698,47 @@ mod tests {
         let merged = LastPayment::with_subscription(Some(legacy), &recovered);
         assert_eq!(merged.status, "paid");
         assert_eq!(merged.subscription_status.as_deref(), Some("active"));
+        assert_eq!(merged.grace_ends_at_ms, None);
+    }
+
+    #[test]
+    fn newest_prefers_settled_on_same_timestamp_and_clears_stale_issue_on_recovery() {
+        let h = parse_history(
+            br#"{"transactions":[
+                {"id":"in_paid","created_at":"2026-12-20T00:00:00Z","amount":2000,"currency":"usd","status":"paid"},
+                {"id":"in_open","created_at":"2026-12-20T00:00:00Z","amount":2000,"currency":"usd","status":"open"}
+            ],"next_cursor":""}"#,
+            "",
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(newest(&h.transactions).unwrap().id, "in_paid");
+
+        // 之前账单待支付且在宽限期，订阅恢复有效且无宽限期但又查不到新账单时，不能一直残留待支付标签
+        let unpaid = LastPayment {
+            created_at_ms: Some(1_790_000_000_000),
+            amount: Some(2000),
+            currency: "USD".to_owned(),
+            status: "open".to_owned(),
+            plan: "plus".to_owned(),
+            checked_at_ms: NOW - 10_000,
+            subscription_status: Some("past_due".to_owned()),
+            subscription_expires_at_ms: Some(1_793_491_200_000),
+            subscription_will_renew: Some(true),
+            subscription_checked_at_ms: Some(NOW - 10_000),
+            delinquent_since_ms: Some(1_790_000_000_000),
+            grace_ends_at_ms: Some(1_900_000_000_000),
+        };
+        let recovered = parse_subscription(
+            br#"{"plan_type":"plus","is_active":true,"is_delinquent":false,"active_until":"2027-01-20T00:00:00Z","will_renew":true,"grace_period_end_timestamp":1900000000}"#,
+            "ws",
+            NOW,
+        )
+        .unwrap();
+        assert!(unpaid.needs_billing_sync(&recovered));
+        let merged = LastPayment::with_subscription(Some(unpaid), &recovered);
+        assert_eq!(merged.status, "active");
+        assert_eq!(merged.created_at_ms, None);
         assert_eq!(merged.grace_ends_at_ms, None);
     }
 }

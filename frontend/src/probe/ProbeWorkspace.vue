@@ -226,10 +226,11 @@ async function runBatch(kind: Batch, ids?: string[]) {
         else if (kind === 'billing') {
           const result = await panelApi.billing(a.id)
           patch(a.id, { payment: result.payment })
-          if (result.history.subscription_problem)
-            subscriptionErrors.value[a.id] = result.history.subscription_problem
-          if (result.history.problem || result.history.subscription_problem)
+          const problem = [result.history.subscription_problem, result.history.problem].filter(Boolean).join('；')
+          if (problem) {
+            subscriptionErrors.value[a.id] = problem
             state.failed++
+          }
         }
         else {
           patch(a.id, { usage: (await panelApi.usage(a.id, 7)).summary })
@@ -396,7 +397,7 @@ onUnmounted(() => { clearTimeout(noticeTimer); if (batch.value) batch.value.stop
           >
             <KeyRound :size="14" aria-hidden="true" /> 免输重登 ({{ reloginTargets.length }})
           </ZButton>
-          <ZButton size="small" :loading="batch?.kind === 'subscription'" :disabled="!canQuery || !!batch || reloginOpen" title="查询所有可查账号的订阅状态与到期日；如需同步账单日，可勾选账号后点「查账单」" @click="runBatch('subscription')"><CreditCard :size="14" aria-hidden="true" /> 查询全部订阅</ZButton>
+          <ZButton size="small" :loading="batch?.kind === 'subscription'" :disabled="!canQuery || !!batch || reloginOpen" title="查询所有可查账号的订阅状态与到期日；待支付/宽限期或周期变更时会同步刷新账单" @click="runBatch('subscription')"><CreditCard :size="14" aria-hidden="true" /> 查询全部订阅</ZButton>
           <ZButton size="small" :loading="loading || panelLoading" aria-label="刷新列表" @click="refresh"><RefreshCw :size="14" aria-hidden="true" /> 刷新</ZButton>
           <ZButton size="small" @click="leaveList({ name: 'import' })"><UserPlus :size="14" aria-hidden="true" /> 导入账号</ZButton>
           <ZButton size="small" aria-label="探测设置" @click="openSettings('groups')"><Settings :size="14" aria-hidden="true" /> 设置</ZButton>
