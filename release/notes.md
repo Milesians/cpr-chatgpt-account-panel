@@ -1,3 +1,9 @@
+## v0.3.16
+
+- 适配 CPR `v3.70.0` 插件 RPC v9 协议，解决在新版 CPR 上加载报「插件清单或协议版本不兼容，请使用当前 SDK 重新构建」（`package_unloadable`）的问题：
+  - 将 `gateway-plugin-sdk` 与发布打包工具 `codex-proxy-plugin-cli` 升级至 CPR `v3.70.0`（`e110812fe1b6726459ce709ec11e7cb4f59c9643`），重新生成 RPC v9 安装包。
+  - 将 `plugin.json` 的 `engines.codex-proxy-rs` 更新为 `>=3.70.0, <4.0.0`。
+
 ## v0.3.15
 
 - 修复账单支付后再查询时仍显示待支付、账单日/续费日/宽限期不更新的问题：

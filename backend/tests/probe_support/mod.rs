@@ -7,7 +7,7 @@ use cpr_chatgpt_account_panel::{PLUGIN_ID, manifest, serve};
 use gateway_plugin_sdk::{
     CallContext, ErrorCode, Frame, Handshake, Message, PROTOCOL_VERSION, PluginFault,
     ResolvedCallBudgets, Stage,
-    call::host::ModelEventBatch,
+    call::host::{HttpRequest, HttpResponse, ModelEventBatch},
     call::model::{CanonicalEvent, ContentKind, ExecutionEvent, FinishReason, Usage},
     client::{read_frame, write_frame},
 };
@@ -496,7 +496,14 @@ impl FakeHost {
                 let id = format!("public-stream-{}", self.seen_public_http.len());
                 self.streams.insert(id.clone(), reply.body);
                 Ok((
-                    json!({"status":reply.status,"http_version":"HTTP/2.0","headers":reply.headers,"stream":id,"trailers":[]}),
+                    serde_json::to_value(HttpResponse {
+                        status: reply.status,
+                        http_version: "HTTP/2.0".into(),
+                        headers: reply.headers,
+                        stream: Some(id),
+                        trailers: Vec::new(),
+                    })
+                    .unwrap(),
                     Vec::new(),
                 ))
             }
@@ -505,16 +512,25 @@ impl FakeHost {
                     .http
                     .pop_front()
                     .expect("unscripted account HTTP request");
+                let request: HttpRequest =
+                    serde_json::from_value(params["request"].clone()).unwrap();
                 self.seen_http.push(SeenRequest {
                     account_id: params["account_id"].as_str().unwrap().to_owned(),
                     revision: params["credential_revision"].as_u64().unwrap(),
-                    headers: serde_json::from_value(params["request"]["headers"].clone()).unwrap(),
+                    headers: request.headers,
                     body: serde_json::from_slice(payload).unwrap(),
                 });
                 let id = format!("stream-{}", self.seen_http.len());
                 self.streams.insert(id.clone(), reply.body);
                 Ok((
-                    json!({"status": reply.status, "http_version": "HTTP/2.0", "headers": reply.headers, "stream": id, "trailers": []}),
+                    serde_json::to_value(HttpResponse {
+                        status: reply.status,
+                        http_version: "HTTP/2.0".into(),
+                        headers: reply.headers,
+                        stream: Some(id),
+                        trailers: Vec::new(),
+                    })
+                    .unwrap(),
                     Vec::new(),
                 ))
             }

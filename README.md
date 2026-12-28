@@ -2,7 +2,7 @@
 
 [Codex Proxy RS](https://github.com/zyycn/codex-proxy-rs)（CPR）的插件：在 CPR 的“插件”导航里统一管理 OpenAI OAuth 账号，查看 **ChatGPT 官方用量**（重点看 **Work**）、**订阅与账单**、**登录设备**和**探测记录**，也可以导入或重新登录账号。
 
-插件 ID `milesians.cpr-chatgpt-account-panel`（发布者 `milesians`），要求 CPR `>=3.44.0, <4.0.0`（清单 v2、RPC v7、`management` v2；导入和重登要用 3.44.0 新增的 `host.http.proxy` 和 `host.proxies.list`）。SDK 和打包 CLI 都固定在 CPR 的 `v3.62.0`（`95c35d0a6733593d1bc2fe735454d4b46776466d`）。
+插件 ID `milesians.cpr-chatgpt-account-panel`（发布者 `milesians`），要求 CPR `>=3.70.0, <4.0.0`（清单 v2、RPC v9、`management` v2；导入和重登使用 `host.http.proxy` 和 `host.proxies.list`）。SDK 和打包 CLI 都固定在 CPR 的 `v3.70.0`（`e110812fe1b6726459ce709ec11e7cb4f59c9643`）。
 
 ## 怎么读
 
@@ -128,7 +128,7 @@ cargo test --manifest-path backend/Cargo.toml
 ## 打包与安装
 
 ```bash
-cargo install --locked --git https://github.com/zyycn/codex-proxy-rs.git --rev 95c35d0a6733593d1bc2fe735454d4b46776466d codex-proxy-plugin-cli --root .tools
+cargo install --locked --git https://github.com/zyycn/codex-proxy-rs.git --rev e110812fe1b6726459ce709ec11e7cb4f59c9643 codex-proxy-plugin-cli --root .tools
 python3 -m venv .tools/zig && .tools/zig/bin/pip install ziglang==0.15.2 cargo-zigbuild==0.23.4
 export PATH="$PWD/.tools/zig/bin:$PATH"   # cargo-zigbuild 经这个环境的 python 找到 Zig
 bash scripts/package            # 默认本机平台；也可传 aarch64-unknown-linux-gnu 等

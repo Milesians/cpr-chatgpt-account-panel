@@ -8,6 +8,7 @@ use cpr_chatgpt_account_panel::{PLUGIN_ID, manifest, serve};
 use gateway_plugin_sdk::{
     CallContext, ErrorCode, Frame, Handshake, Message, PROTOCOL_VERSION, PluginFault,
     ResolvedCallBudgets, Stage,
+    call::host::{HttpRequest, HttpResponse},
     client::{read_frame, write_frame},
 };
 use serde_json::{Value, json};
@@ -569,20 +570,28 @@ impl FakeHost {
                     .into_bytes();
             }
         }
+        let request: HttpRequest = serde_json::from_value(params["request"].clone()).unwrap();
         self.seen_http.push(SeenRequest {
             account_id,
             proxy_id,
             revision,
-            method: params["request"]["method"].as_str().unwrap().to_owned(),
-            url,
-            headers: serde_json::from_value(params["request"]["headers"].clone()).unwrap(),
+            method: request.method,
+            url: request.url,
+            headers: request.headers,
             body_len: payload.len(),
             body: payload.to_vec(),
         });
         let id = format!("stream-{}", self.seen_http.len());
         self.streams.insert(id.clone(), reply.body);
         Ok((
-            json!({"status": reply.status, "http_version": "HTTP/2.0", "headers": reply.headers, "stream": id, "trailers": []}),
+            serde_json::to_value(HttpResponse {
+                status: reply.status,
+                http_version: "HTTP/2.0".into(),
+                headers: reply.headers,
+                stream: Some(id),
+                trailers: Vec::new(),
+            })
+            .unwrap(),
             Vec::new(),
         ))
     }
