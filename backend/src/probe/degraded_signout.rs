@@ -15,9 +15,10 @@ use gateway_plugin_sdk::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::chatgpt::Session;
+use crate::chatgpt;
 use crate::clock::now_ms;
 use crate::devices;
+use crate::host as panel_host;
 use crate::probe::config::Config;
 use crate::probe::health::AutoSignOutNotice;
 use crate::probe::host;
@@ -159,20 +160,29 @@ enum SignOutOutcome {
 }
 
 async fn run_sign_out_all(host: &HostClient, account_id: &str) -> SignOutOutcome {
-    let session = match Session::open(host, account_id).await {
-        Ok(session) => session,
-        Err(problem) => {
+    let account = match panel_host::account(host, account_id).await {
+        Ok(account) => account,
+        Err(error) => {
             return SignOutOutcome::Failed {
                 revision: None,
                 signed_out: 0,
                 cpr_voided: false,
                 cpr_voided_early: false,
-                message: problem.message,
+                message: chatgpt::host_problem(&error).message,
             };
         }
     };
-    let revision = session.revision();
-    match devices::sign_out_all(&session).await {
+    if let Some(problem) = chatgpt::blocker(&account, now_ms()) {
+        return SignOutOutcome::Failed {
+            revision: None,
+            signed_out: 0,
+            cpr_voided: false,
+            cpr_voided_early: false,
+            message: problem.message,
+        };
+    }
+    let revision = account.credential_revision;
+    match devices::sign_out_all(host, account_id, None).await {
         Ok(out) => SignOutOutcome::Done {
             revision,
             signed_out: out.signed_out,

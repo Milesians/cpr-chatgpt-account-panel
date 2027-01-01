@@ -242,28 +242,74 @@ fn history(status: &str, cursor: &str) -> Value {
     ], "next_cursor": cursor})
 }
 
+fn sub_ok(mut fields: Value) -> Value {
+    let map = fields.as_object_mut().expect("subscription object");
+    let upstream = Value::Object(map.clone());
+    let plan_type = map.get("plan_type").cloned().unwrap_or(Value::Null);
+    let is_active = map.get("is_active").cloned().unwrap_or(Value::Null);
+    let is_delinquent = map.get("is_delinquent").cloned().unwrap_or(Value::Null);
+    let starts_at = map.get("starts_at").cloned().unwrap_or(Value::Null);
+    let expires_at = map
+        .get("expires_at")
+        .or_else(|| map.get("active_until"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let delinquent_since = map.get("delinquent_since").cloned().unwrap_or(Value::Null);
+    let grace_ends_at = map.get("grace_ends_at").cloned().unwrap_or(Value::Null);
+    let will_renew = map.get("will_renew").cloned().unwrap_or(Value::Null);
+    let observed_at = map
+        .get("observed_at")
+        .cloned()
+        .unwrap_or_else(|| json!("2027-01-01T00:00:00Z"));
+    json!({
+        "Ok": {
+            "upstream": upstream,
+            "starts_at": starts_at,
+            "expires_at": expires_at,
+            "plan_type": plan_type,
+            "is_active": is_active,
+            "is_delinquent": is_delinquent,
+            "delinquent_since": delinquent_since,
+            "grace_ends_at": grace_ends_at,
+            "will_renew": will_renew,
+            "billing_period": null,
+            "billing_currency": null,
+            "observed_at": observed_at,
+        }
+    })
+}
+
+fn sub_none() -> Value {
+    json!({ "Ok": null })
+}
+
+fn sub_err(kind: &str, message: &str) -> Value {
+    json!({ "Err": { "kind": kind, "message": message } })
+}
+
 #[tokio::test]
 async fn first_billing_page_records_the_newest_payment_and_grace_period() {
     let mut host = FakeHost::new(&["acct_a"]);
-    host.http.extend([
-        ok(history("failed", "c2")),
-        ok(json!({"account_id": "chatgpt-acct_a", "plan_type": "plus", "is_active": true, "is_delinquent": true,
-            "active_until": "2026-11-01T00:00:00Z", "grace_period_end_timestamp": 1_900_000_000})),
-    ]);
+    host.http.push_back(ok(history("failed", "c2")));
+    host.subscriptions.push_back(sub_ok(json!({
+        "plan_type": "plus",
+        "is_active": true,
+        "is_delinquent": true,
+        "expires_at": "2026-11-01T00:00:00Z",
+        "grace_ends_at": "2030-03-17T17:46:40Z"
+    })));
     let mut peer = Peer::start(json!({})).await;
     let (code, body) = peer
         .api("GET", "api/billing", "id=acct_a", None, &mut host)
         .await;
     assert_eq!(code, 200, "{body}");
     assert_no_secret(&body);
+    assert_eq!(host.seen_http.len(), 1);
     assert_eq!(
         host.seen_http[0].path(),
         "/backend-api/payments/transaction-history?account_id=chatgpt-acct_a&limit=20"
     );
-    assert_eq!(
-        host.seen_http[1].path(),
-        "/backend-api/subscriptions?account_id=chatgpt-acct_a"
-    );
+    assert_eq!(host.seen_subscriptions, vec![("acct_a".into(), None)]);
     let rows = body["history"]["transactions"].as_array().unwrap();
     assert_eq!(
         rows[0]["document_url"],
@@ -291,13 +337,14 @@ async fn first_billing_page_records_the_newest_payment_and_grace_period() {
         .api("GET", "api/billing", "id=acct_a&cursor=c2", None, &mut host)
         .await;
     assert_eq!(code, 200);
-    assert_eq!(host.seen_http.len(), 3);
-    assert!(host.seen_http[2].path().ends_with("&cursor=c2"));
+    assert_eq!(host.seen_http.len(), 2);
+    assert!(host.seen_http[1].path().ends_with("&cursor=c2"));
+    assert_eq!(host.seen_subscriptions.len(), 1);
     assert_eq!(host.get("payments", "acct_a").unwrap()["status"], "failed");
 
-    // 能读到新账单但没读到订阅，不抹去上一次查到的到期日和宽限期。
-    host.http
-        .extend([ok(history("paid", "")), status(500, json!({}))]);
+    // 能读到新账单但官方订阅返回 None（上游失败/超时）时，不抹去上一次查到的到期日和宽限期。
+    host.http.push_back(ok(history("paid", "")));
+    host.subscriptions.push_back(sub_none());
     let (code, body) = peer
         .api("GET", "api/billing", "id=acct_a", None, &mut host)
         .await;
@@ -315,12 +362,23 @@ async fn first_billing_page_checks_subscription_even_when_bill_is_paid_or_forbid
     let mut host = FakeHost::new(&["acct_a", "acct_member"]);
     host.http.extend([
         ok(history("paid", "")),
-        ok(json!({"account_id": "chatgpt-acct_a", "plan_type": "plus", "is_active": true, "is_delinquent": true,
-            "active_until": "2026-11-01T00:00:00Z", "became_delinquent_timestamp": 1_899_900_000,
-            "grace_period_end_timestamp": 1_900_000_000})),
         status(403, json!({"detail": "forbidden"})),
-        ok(json!({"account_id": "chatgpt-acct_member", "plan_type": "team", "is_active": true, "is_delinquent": true,
-            "grace_period_end_timestamp": 1_900_200_000})),
+    ]);
+    host.subscriptions.extend([
+        sub_ok(json!({
+            "plan_type": "plus",
+            "is_active": true,
+            "is_delinquent": true,
+            "expires_at": "2026-11-01T00:00:00Z",
+            "became_delinquent_timestamp": 1_899_900_000_i64,
+            "grace_ends_at": "2030-03-17T17:46:40Z"
+        })),
+        sub_ok(json!({
+            "plan_type": "team",
+            "is_active": true,
+            "is_delinquent": true,
+            "grace_period_end_timestamp": 1_900_200_000_i64
+        })),
     ]);
     let mut peer = Peer::start(json!({})).await;
 
@@ -328,7 +386,8 @@ async fn first_billing_page_checks_subscription_even_when_bill_is_paid_or_forbid
         .api("GET", "api/billing", "id=acct_a", None, &mut host)
         .await;
     assert_eq!(code, 200, "{body}");
-    assert_eq!(host.seen_http.len(), 2);
+    assert_eq!(host.seen_http.len(), 1);
+    assert_eq!(host.seen_subscriptions, vec![("acct_a".into(), None)]);
     assert_eq!(body["payment"]["status"], "paid");
     assert_eq!(body["payment"]["subscription_status"], "past_due");
     assert_eq!(body["payment"]["grace_ends_at_ms"], 1_900_000_000_000_i64);
@@ -356,29 +415,26 @@ async fn first_billing_page_checks_subscription_even_when_bill_is_paid_or_forbid
 async fn querying_subscription_or_billing_after_paying_updates_status_dates_and_grace() {
     let mut host = FakeHost::new(&["acct_a"]);
     // 1. 支付前：账单待支付、处于宽限期
-    host.http.extend([
-        ok(json!({
-            "transactions": [{
-                "id": "in_due",
-                "created_at": "2026-11-01T00:00:00Z",
-                "amount": 2000,
-                "currency": "usd",
-                "status": "open",
-                "type": "invoice"
-            }],
-            "next_cursor": ""
-        })),
-        ok(json!({
-            "account_id": "chatgpt-acct_a",
-            "plan_type": "plus",
-            "is_active": true,
-            "is_delinquent": true,
-            "active_until": "2026-11-01T00:00:00Z",
-            "will_renew": true,
-            "became_delinquent_timestamp": 1_899_900_000,
-            "grace_period_end_timestamp": 1_900_000_000
-        })),
-    ]);
+    host.http.push_back(ok(json!({
+        "transactions": [{
+            "id": "in_due",
+            "created_at": "2026-11-01T00:00:00Z",
+            "amount": 2000,
+            "currency": "usd",
+            "status": "open",
+            "type": "invoice"
+        }],
+        "next_cursor": ""
+    })));
+    host.subscriptions.push_back(sub_ok(json!({
+        "plan_type": "plus",
+        "is_active": true,
+        "is_delinquent": true,
+        "expires_at": "2026-11-01T00:00:00Z",
+        "will_renew": true,
+        "became_delinquent_timestamp": 1_899_900_000_i64,
+        "grace_ends_at": "2030-03-17T17:46:40Z"
+    })));
     let mut peer = Peer::start(json!({})).await;
     let (code, before) = peer
         .api("GET", "api/billing", "id=acct_a", None, &mut host)
@@ -388,40 +444,37 @@ async fn querying_subscription_or_billing_after_paying_updates_status_dates_and_
     assert_eq!(before["payment"]["subscription_status"], "past_due");
     assert_eq!(before["payment"]["grace_ends_at_ms"], 1_900_000_000_000_i64);
 
-    // 2. 支付后通过「查订阅」刷新：上游订阅返回 active + is_delinquent=false（即便仍带未来宽限期时间戳），
+    // 2. 支付后通过「查订阅」刷新：经 CPR SDK 返回 active + is_delinquent=false（即便仍带未来宽限期时间戳），
     //    且账号原先处于待支付/宽限期，应自动顺带同步最新账单并清掉宽限期，同时更新账单日与续费日
-    host.http.extend([
-        ok(json!({
-            "account_id": "chatgpt-acct_a",
-            "plan_type": "plus",
-            "is_active": true,
-            "is_delinquent": false,
-            "active_until": "2026-12-01T00:00:00Z",
-            "will_renew": true,
-            "grace_period_end_timestamp": 1_900_000_000
-        })),
-        ok(json!({
-            "transactions": [
-                {
-                    "id": "in_paid",
-                    "created_at": "2026-11-02T00:00:00Z",
-                    "amount": 2000,
-                    "currency": "usd",
-                    "status": "paid",
-                    "type": "invoice"
-                },
-                {
-                    "id": "in_due",
-                    "created_at": "2026-11-01T00:00:00Z",
-                    "amount": 2000,
-                    "currency": "usd",
-                    "status": "open",
-                    "type": "invoice"
-                }
-            ],
-            "next_cursor": ""
-        })),
-    ]);
+    host.subscriptions.push_back(sub_ok(json!({
+        "plan_type": "plus",
+        "is_active": true,
+        "is_delinquent": false,
+        "expires_at": "2026-12-01T00:00:00Z",
+        "will_renew": true,
+        "grace_ends_at": "2030-03-17T17:46:40Z"
+    })));
+    host.http.push_back(ok(json!({
+        "transactions": [
+            {
+                "id": "in_paid",
+                "created_at": "2026-11-02T00:00:00Z",
+                "amount": 2000,
+                "currency": "usd",
+                "status": "paid",
+                "type": "invoice"
+            },
+            {
+                "id": "in_due",
+                "created_at": "2026-11-01T00:00:00Z",
+                "amount": 2000,
+                "currency": "usd",
+                "status": "open",
+                "type": "invoice"
+            }
+        ],
+        "next_cursor": ""
+    })));
     let (code, after_sub) = peer
         .api("GET", "api/subscription", "id=acct_a", None, &mut host)
         .await;
@@ -439,38 +492,77 @@ async fn querying_subscription_or_billing_after_paying_updates_status_dates_and_
     assert!(saved.get("grace_ends_at_ms").is_none());
     assert_eq!(saved["created_at_ms"], 1_793_577_600_000_i64);
 
-    // 3. 当账单已付、无宽限期且到期日未变化时，再次「查订阅」只发 1 个订阅请求不冗余查账单
-    host.http.push_back(ok(json!({
-        "account_id": "chatgpt-acct_a",
+    // 3. 当账单已付、无宽限期且到期日未变化时，再次「查订阅」只调用 CPR SDK，不读凭据也不发账号 HTTP 请求
+    host.subscriptions.push_back(sub_ok(json!({
         "plan_type": "plus",
         "is_active": true,
         "is_delinquent": false,
-        "active_until": "2026-12-01T00:00:00Z",
+        "expires_at": "2026-12-01T00:00:00Z",
         "will_renew": true
     })));
-    let prev_calls = host.seen_http.len();
+    let prev_http = host.seen_http.len();
+    host.calls.clear();
     let (code, steady) = peer
         .api("GET", "api/subscription", "id=acct_a", None, &mut host)
         .await;
     assert_eq!(code, 200, "{steady}");
-    assert_eq!(host.seen_http.len(), prev_calls + 1);
+    assert_eq!(host.seen_http.len(), prev_http);
+    assert!(
+        !host.calls.iter().any(|c| c == "host.auth.get"),
+        "steady subscription query must not touch credentials: {:?}",
+        host.calls
+    );
+    assert_eq!(host.seen_subscriptions.len(), 3);
     assert_eq!(steady["payment"]["status"], "paid");
 }
 
 #[tokio::test]
-async fn challenge_pages_and_bad_input_are_reported() {
+async fn subscription_service_failures_and_bad_input_are_reported() {
     let mut host = FakeHost::new(&["acct_a"]);
+    host.subscriptions.extend([
+        sub_none(),
+        sub_err("conflict", "账号代理绑定已变化或不可用"),
+        sub_err("unavailable", "请先刷新令牌"),
+        sub_err("not_found", "公开服务不存在：accounts.subscription"),
+    ]);
+    let mut peer = Peer::start(json!({})).await;
+    let (code, body) = peer
+        .api("GET", "api/subscription", "id=acct_a", None, &mut host)
+        .await;
+    assert_eq!(code, 502, "{body}");
+    assert_eq!(body["error"]["code"], "upstream_unavailable");
+    assert!(host.get("payments", "acct_a").is_none());
+
+    let (code, body) = peer
+        .api("GET", "api/subscription", "id=acct_a", None, &mut host)
+        .await;
+    assert_eq!(code, 502, "{body}");
+    assert_eq!(body["error"]["code"], "credential_changed");
+
+    let (code, body) = peer
+        .api("GET", "api/subscription", "id=acct_a", None, &mut host)
+        .await;
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body["error"]["code"], "token_expired");
+
+    let (code, body) = peer
+        .api("GET", "api/subscription", "id=acct_a", None, &mut host)
+        .await;
+    assert_eq!(code, 502, "{body}");
+    assert_eq!(body["error"]["code"], "host_callback");
+
+    // 账单接口仍直接访问 ChatGPT，遇到 Cloudflare 挑战页时应返回 upstream_challenge 且不再查订阅
     host.http.push_back(support::HttpReply {
         status: 403,
         headers: vec![("cf-mitigated".into(), b"challenge".to_vec())],
         body: b"<html>".to_vec(),
     });
-    let mut peer = Peer::start(json!({})).await;
     let (code, body) = peer
-        .api("GET", "api/subscription", "id=acct_a", None, &mut host)
+        .api("GET", "api/billing", "id=acct_a", None, &mut host)
         .await;
-    assert_eq!(code, 502);
+    assert_eq!(code, 502, "{body}");
     assert_eq!(body["error"]["code"], "upstream_challenge");
+
     let (code, _) = peer
         .api(
             "GET",
@@ -499,17 +591,21 @@ async fn challenge_pages_and_bad_input_are_reported() {
 #[tokio::test]
 async fn billing_error_keeps_previous_billing_date_when_subscription_succeeds() {
     let mut host = FakeHost::new(&["acct_a"]);
-    host.http.extend([
-        ok(history("paid", "")),
-        ok(
-            json!({"account_id": "chatgpt-acct_a", "plan_type": "plus", "is_active": true,
-            "active_until": "2026-11-01T00:00:00Z", "will_renew": true}),
-        ),
-        status(500, json!({})),
-        ok(
-            json!({"account_id": "chatgpt-acct_a", "plan_type": "plus", "is_active": true,
-            "active_until": "2026-12-01T00:00:00Z", "will_renew": true}),
-        ),
+    host.http
+        .extend([ok(history("paid", "")), status(500, json!({}))]);
+    host.subscriptions.extend([
+        sub_ok(json!({
+            "plan_type": "plus",
+            "is_active": true,
+            "expires_at": "2026-11-01T00:00:00Z",
+            "will_renew": true
+        })),
+        sub_ok(json!({
+            "plan_type": "plus",
+            "is_active": true,
+            "expires_at": "2026-12-01T00:00:00Z",
+            "will_renew": true
+        })),
     ]);
     let mut peer = Peer::start(json!({})).await;
     let (code, first) = peer

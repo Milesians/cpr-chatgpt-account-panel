@@ -185,6 +185,7 @@ async function save() {
           <span>· {{ levelLabel[r.from] }} → 降智（{{ r.model }}）</span>
           <template v-if="r.success">
             <span v-if="r.signed_out > 0">· 登出 {{ r.signed_out }} 台<template v-if="r.cpr_voided">（CPR 令牌已失效）</template></span>
+            <span v-else-if="r.cpr_voided">· 已请求登出所有设备（CPR 令牌已失效）</span>
             <span v-else>· 当前无在线设备</span>
           </template>
           <span v-else-if="r.error" class="text-z-warning-text">· {{ r.error }}</span>

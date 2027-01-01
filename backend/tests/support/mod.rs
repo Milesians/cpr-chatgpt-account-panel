@@ -82,6 +82,9 @@ pub struct FakeHost {
     pub forbidden_secrets: Vec<String>,
     pub http: VecDeque<HttpReply>,
     pub seen_http: Vec<SeenRequest>,
+    /// 模拟 `host.services.call("accounts.subscription")` 的返回序列（`{"Ok": Option<ProviderSubscription>}` 或 `{"Err": ServiceError}`）
+    pub subscriptions: VecDeque<Value>,
+    pub seen_subscriptions: Vec<(String, Option<String>)>,
     pub calls: Vec<String>,
     pub last_oauth_state: String,
     /// 假的 CPR 管理接口（经 `host.http.dispatch` 调宿主路由）
@@ -99,6 +102,12 @@ pub struct FakeHost {
     pub cpr_admin_calls: Vec<String>,
     pub cpr_oauth_starts: Vec<Value>,
     pub cpr_oauth_completes: Vec<Value>,
+    /// 模拟 `GET /api/admin/accounts/devices` 的 `(HTTP 状态码, 信封)` 队列
+    pub cpr_devices_replies: VecDeque<(u16, Value)>,
+    /// 模拟 `POST /api/admin/accounts/devices/sign-out` 的 `(HTTP 状态码, 信封)` 队列
+    pub cpr_device_sign_out_replies: VecDeque<(u16, Value)>,
+    /// 记录每次 `POST /api/admin/accounts/devices/sign-out` 的请求正文
+    pub cpr_device_sign_out_calls: Vec<Value>,
     pub cpr_next_plan_type: Option<String>,
     /// 若设置了期望的凭据 schema_version（如 CPR 3.65+ 的 2），`oauth/start` 复登会严格校验并在不匹配时返回 400
     pub cpr_expected_credential_schema: Option<u64>,
@@ -429,6 +438,23 @@ impl FakeHost {
             ("GET", "/api/admin/account-groups/options") => {
                 ok(json!({"items": self.cpr_groups, "page": {"totalPages": 1}}))
             }
+            ("GET", "/api/admin/accounts/devices") => {
+                let (_, q) = url.split_once('?').expect("devices needs accountId");
+                let id = cpr_chatgpt_account_panel::api::parse_query(q)
+                    .remove("accountId")
+                    .expect("devices needs accountId");
+                assert!(!id.is_empty(), "devices accountId must not be empty");
+                self.cpr_devices_replies
+                    .pop_front()
+                    .expect("unscripted GET /api/admin/accounts/devices")
+            }
+            ("POST", "/api/admin/accounts/devices/sign-out") => {
+                let body: Value = serde_json::from_slice(payload).unwrap();
+                self.cpr_device_sign_out_calls.push(body);
+                self.cpr_device_sign_out_replies
+                    .pop_front()
+                    .expect("unscripted POST /api/admin/accounts/devices/sign-out")
+            }
             ("POST", "/api/admin/accounts/batch-update") => {
                 let body: Value = serde_json::from_slice(payload).unwrap();
                 let keys: std::collections::BTreeSet<&str> = body
@@ -745,17 +771,35 @@ impl FakeHost {
                 let deleted = self.state.remove(&key).is_some();
                 Ok((json!({"deleted": deleted}), Vec::new()))
             }
-            "host.services.call" => {
-                assert_eq!(
-                    params,
-                    &json!({"operation":"settings.preview_client_profile","input":["openai",null]})
-                );
-                let profile = json!({
-                    "userAgent":"codex_cli_rs/0.156.1 (Ubuntu 24.4.0; x86_64) xterm-256color",
-                    "originator":"codex_cli_rs", "codexVersion":"0.156.1", "source":"global"
-                });
-                Ok((json!({"Ok":profile}), Vec::new()))
-            }
+            "host.services.call" => match params["operation"].as_str().unwrap_or_default() {
+                "settings.preview_client_profile" => {
+                    assert_eq!(
+                        params,
+                        &json!({"operation":"settings.preview_client_profile","input":["openai",null]})
+                    );
+                    let profile = json!({
+                        "userAgent":"codex_cli_rs/0.156.1 (Ubuntu 24.4.0; x86_64) xterm-256color",
+                        "originator":"codex_cli_rs", "codexVersion":"0.156.1", "source":"global"
+                    });
+                    Ok((json!({"Ok":profile}), Vec::new()))
+                }
+                "accounts.subscription" => {
+                    let input = params["input"]
+                        .as_array()
+                        .expect("subscription tuple input");
+                    assert_eq!(input.len(), 2, "unexpected subscription input: {params}");
+                    let account_id = input[0].as_str().expect("account_id string").to_owned();
+                    let expected_proxy_id = input[1].as_str().map(str::to_owned);
+                    self.seen_subscriptions
+                        .push((account_id, expected_proxy_id));
+                    let reply = self
+                        .subscriptions
+                        .pop_front()
+                        .expect("unscripted accounts.subscription service call");
+                    Ok((reply, Vec::new()))
+                }
+                other => panic!("unexpected host.services.call operation: {other} ({params})"),
+            },
             "host.http.dispatch" => {
                 let body = match params["body"]["kind"].as_str().unwrap() {
                     "bytes" => payload.to_vec(),

@@ -1,3 +1,12 @@
+## v0.3.17
+
+- 升级 `gateway-plugin-sdk` 与打包工具 `codex-proxy-plugin-cli` 至 CPR `v3.71.0`（`8f13e01dc723aa819475e921c8bc2655e00089af`），将 `plugin.json` 的 `engines.codex-proxy-rs` 更新为 `>=3.71.0, <4.0.0`。
+- 订阅查询切换至 CPR 官方插件 SDK 服务 `accounts::GetSubscription`（对应管理 API `GET /api/admin/accounts/subscription`）：
+  - 移除插件直连 `/backend-api/subscriptions` 的实现，常规订阅查询不再读取账号访问令牌，保留 `is_delinquent=false` 时清除残留宽限期及账单同步兜底逻辑。
+- 登录设备管理与「判定降智自动登出所有设备」切换至 CPR 官方管理接口 `GET /api/admin/accounts/devices` 与 `POST /api/admin/accounts/devices/sign-out`：
+  - 移除插件直连 `/backend-api/accounts/sessions*`、POST 写请求与 JWT `session_id` 解析，全面复用 CPR 维护的 Desktop WebView 请求头、64 位列表 `version` 校验与代理出口。
+  - 「登出所有设备」与降智自动登出直接调用官方 `scope: "all"`（底层 `POST /backend-api/accounts/logout_all`），并适配前端展示与 TG 通知文案；「登出其他设备」继续基于官方列表与单台登出逐台复核后安全执行。
+
 ## v0.3.16
 
 - 适配 CPR `v3.70.0` 插件 RPC v9 协议，解决在新版 CPR 上加载报「插件清单或协议版本不兼容，请使用当前 SDK 重新构建」（`package_unloadable`）的问题：

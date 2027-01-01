@@ -3,7 +3,7 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::{FakeHost, HttpReply, Peer, ok, status};
+use support::{FakeHost, HttpReply, Peer, ok};
 
 fn probe_config() -> Value {
     json!({
@@ -41,21 +41,55 @@ fn ticket_reply(ticket: &str) -> HttpReply {
     }
 }
 
-fn listing(rows: &[(&str, bool)]) -> HttpReply {
+fn hash(ch: char) -> String {
+    std::iter::repeat_n(ch, 64).collect()
+}
+
+fn admin_devices(version: &str, rows: &[(char, &str, bool, bool)]) -> (u16, Value) {
     let devices: Vec<Value> = rows
         .iter()
-        .map(|(sid, current)| {
+        .map(|(ch, name, current, can_sign_out)| {
             json!({
-                "session_id": sid,
-                "display_name": format!("dev-{}", sid.trim_start_matches("sess_")),
+                "id": hash(*ch),
+                "name": name,
                 "platform": "macOS",
-                "is_current_device": current,
-                "is_trusted_device": false,
-                "app_sessions": [{"client_type": "app", "client_name": "Codex"}]
+                "apps": ["Codex"],
+                "current": current,
+                "credentialSession": current,
+                "trusted": false,
+                "canSignOut": can_sign_out,
+                "location": "Tokyo · JP",
+                "signedInAt": "2026-12-31T00:00:00Z",
             })
         })
         .collect();
-    ok(json!({"devices": devices}))
+    (
+        200,
+        json!({
+            "code": 200,
+            "message": "ok",
+            "data": {
+                "version": version,
+                "devices": devices,
+                "checkedAt": "2027-01-01T00:00:00Z",
+            }
+        }),
+    )
+}
+
+fn admin_sign_out(completed: usize, all_requested: bool) -> (u16, Value) {
+    (
+        200,
+        json!({
+            "code": 200,
+            "message": "ok",
+            "data": {
+                "completed": completed,
+                "allRequested": all_requested,
+                "problem": null,
+            }
+        }),
+    )
 }
 
 fn tg_ok() -> HttpReply {
@@ -79,14 +113,17 @@ fn push_turnstate_ok(host: &mut FakeHost) {
     }
 }
 
-fn push_sign_out_all_two_devices(host: &mut FakeHost) {
-    host.http.extend([
-        listing(&[("sess_cpr", true), ("sess_other", false)]),
-        ok(json!({})),
-        listing(&[("sess_cpr", true)]),
-        ok(json!({})),
-        status(401, json!({"detail": "token_revoked"})),
-    ]);
+fn push_sign_out_all_via_cpr(host: &mut FakeHost) {
+    let ver = hash('a');
+    host.cpr_devices_replies.push_back(admin_devices(
+        &ver,
+        &[
+            ('1', "dev-cpr", true, false),
+            ('2', "dev-other", false, true),
+        ],
+    ));
+    host.cpr_device_sign_out_replies
+        .push_back(admin_sign_out(0, true));
 }
 
 async fn start_turnstate(peer: &mut Peer, host: &mut FakeHost, account_id: &str) -> Value {
@@ -136,18 +173,11 @@ async fn save_and_enable_auto_login(peer: &mut Peer, host: &mut FakeHost, accoun
     assert_eq!(code, 200, "{body}");
 }
 
-fn revoked_sessions(host: &FakeHost, account_id: &str) -> Vec<String> {
-    host.seen_http
+fn sign_out_all_calls(host: &FakeHost, account_id: &str) -> Vec<Value> {
+    host.cpr_device_sign_out_calls
         .iter()
-        .filter(|r| {
-            r.account_id == account_id
-                && r.method == "POST"
-                && r.path() == "/backend-api/accounts/sessions/revoke"
-        })
-        .map(|r| {
-            let body: Value = serde_json::from_slice(&r.body).unwrap();
-            body["session_id"].as_str().unwrap().to_owned()
-        })
+        .filter(|body| body["accountId"] == account_id && body["scope"] == "all")
+        .cloned()
         .collect()
 }
 
@@ -224,19 +254,17 @@ async fn prolite_and_pro_degraded_auto_sign_out_and_suppress_auto_relogin() {
         .await;
     assert_eq!(code, 200, "{body}");
 
-    // 第 1 次降智测票确认变为降智 → 立刻自动登出所有设备 + 发送两条 TG 通知（判定变化 + 降智自动登出）
+    // 第 1 次降智测票确认变为降智 → 立刻经 CPR 官方接口登出所有设备 + 发送两条 TG 通知（判定变化 + 降智自动登出）
     push_turnstate_degraded(&mut host);
-    push_sign_out_all_two_devices(&mut host);
+    push_sign_out_all_via_cpr(&mut host);
     host.http.push_back(tg_ok());
     host.http.push_back(tg_ok());
     let run = start_turnstate(&mut peer, &mut host, "acct_prolite").await;
     assert_eq!(run["run"]["verdict"]["level"], "degraded");
 
-    assert_eq!(
-        revoked_sessions(&host, "acct_prolite"),
-        vec!["sess_other", "sess_cpr"],
-        "must revoke other sessions first and CPR session last"
-    );
+    let calls = sign_out_all_calls(&host, "acct_prolite");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["confirmed"], true);
 
     // 验证统一配置视图中记录了本次自动登出
     let (code, view) = peer
@@ -248,10 +276,10 @@ async fn prolite_and_pro_degraded_auto_sign_out_and_suppress_auto_relogin() {
     assert_eq!(records[0]["account_id"], "acct_prolite");
     assert_eq!(records[0]["plan"], "prolite");
     assert_eq!(records[0]["success"], true);
-    assert_eq!(records[0]["signed_out"], 2);
+    assert_eq!(records[0]["signed_out"], 0);
     assert_eq!(records[0]["cpr_voided"], true);
 
-    // 验证 TG 通知包含降智自动登出完成文案
+    // 验证 TG 通知包含降智自动登出完成与全局登出文案
     let tg_texts: Vec<String> = host
         .seen_http
         .iter()
@@ -262,9 +290,9 @@ async fn prolite_and_pro_degraded_auto_sign_out_and_suppress_auto_relogin() {
         })
         .collect();
     assert!(
-        tg_texts
-            .iter()
-            .any(|t| t.contains("降智自动登出完成") && t.contains("ProLite")),
+        tg_texts.iter().any(|t| t.contains("降智自动登出完成")
+            && t.contains("ProLite")
+            && t.contains("已向 ChatGPT 请求登出所有设备")),
         "{tg_texts:?}"
     );
 
@@ -285,14 +313,14 @@ async fn prolite_and_pro_degraded_auto_sign_out_and_suppress_auto_relogin() {
     );
 
     // 同一降智周期内再连续测 3 次降智：不得重复登出
-    let revokes_before = revoked_sessions(&host, "acct_prolite").len();
+    let calls_before = sign_out_all_calls(&host, "acct_prolite").len();
     for _ in 0..3 {
         push_turnstate_degraded(&mut host);
         start_turnstate(&mut peer, &mut host, "acct_prolite").await;
     }
     assert_eq!(
-        revoked_sessions(&host, "acct_prolite").len(),
-        revokes_before
+        sign_out_all_calls(&host, "acct_prolite").len(),
+        calls_before
     );
 
     // 紧接着该账号被 CPR 标为 expired，运行 reconcile：自动重登必须被取消，不能发起任何登录请求！
@@ -309,7 +337,7 @@ async fn prolite_and_pro_degraded_auto_sign_out_and_suppress_auto_relogin() {
     push_turnstate_degraded(&mut host);
     host.http.push_back(tg_ok()); // 判定异常确认 TG 通知
     start_turnstate(&mut peer, &mut host, "acct_plus").await;
-    assert!(revoked_sessions(&host, "acct_plus").is_empty());
+    assert!(sign_out_all_calls(&host, "acct_plus").is_empty());
 }
 
 #[tokio::test]
@@ -322,7 +350,7 @@ async fn enabling_does_not_retroactively_sign_out_already_degraded_accounts() {
     push_turnstate_degraded(&mut host);
     host.http.push_back(tg_ok());
     start_turnstate(&mut peer, &mut host, "acct_pro").await;
-    assert!(revoked_sessions(&host, "acct_pro").is_empty());
+    assert!(sign_out_all_calls(&host, "acct_pro").is_empty());
 
     // 之后才开启开关并跑维护：不回溯踢出历史降智账号
     let (code, body) = peer
@@ -336,7 +364,7 @@ async fn enabling_does_not_retroactively_sign_out_already_degraded_accounts() {
         .await;
     assert_eq!(code, 200, "{body}");
     peer.reconcile(&mut host).await;
-    assert!(revoked_sessions(&host, "acct_pro").is_empty());
+    assert!(sign_out_all_calls(&host, "acct_pro").is_empty());
 
     // 先连续 3 次正常恢复，再单次降智 → 此时应该立刻触发自动登出
     for i in 0..3 {
@@ -347,14 +375,11 @@ async fn enabling_does_not_retroactively_sign_out_already_degraded_accounts() {
         start_turnstate(&mut peer, &mut host, "acct_pro").await;
     }
     push_turnstate_degraded(&mut host);
-    push_sign_out_all_two_devices(&mut host);
+    push_sign_out_all_via_cpr(&mut host);
     host.http.push_back(tg_ok());
     host.http.push_back(tg_ok());
     start_turnstate(&mut peer, &mut host, "acct_pro").await;
-    assert_eq!(
-        revoked_sessions(&host, "acct_pro"),
-        vec!["sess_other", "sess_cpr"]
-    );
+    assert_eq!(sign_out_all_calls(&host, "acct_pro").len(), 1);
 }
 
 #[tokio::test]
@@ -364,12 +389,26 @@ async fn manual_sign_out_all_cancels_auto_relogin_until_relogin_restores_credent
     save_and_enable_auto_login(&mut peer, &mut host, "acct_a").await;
 
     // 1. 登出其他设备（不登出 CPR 会话）不应暂停自动重登
-    host.http.extend([
-        listing(&[("sess_cpr", true), ("sess_phone", false)]),
-        listing(&[("sess_cpr", true), ("sess_phone", false)]),
-        ok(json!({})),
-        listing(&[("sess_cpr", true)]),
+    let ver = hash('a');
+    host.cpr_devices_replies.extend([
+        admin_devices(
+            &ver,
+            &[
+                ('1', "dev-cpr", true, false),
+                ('2', "dev-phone", false, true),
+            ],
+        ),
+        admin_devices(
+            &ver,
+            &[
+                ('1', "dev-cpr", true, false),
+                ('2', "dev-phone", false, true),
+            ],
+        ),
+        admin_devices(&ver, &[('1', "dev-cpr", true, false)]),
     ]);
+    host.cpr_device_sign_out_replies
+        .push_back(admin_sign_out(1, false));
     let (code, body) = peer
         .api(
             "POST",
@@ -391,7 +430,7 @@ async fn manual_sign_out_all_cancels_auto_relogin_until_relogin_restores_credent
     );
 
     // 2. 界面手动点击「登出所有设备」→ 写入手动登出抑制标记
-    push_sign_out_all_two_devices(&mut host);
+    push_sign_out_all_via_cpr(&mut host);
     let (code, body) = peer
         .api(
             "POST",
@@ -403,6 +442,7 @@ async fn manual_sign_out_all_cancels_auto_relogin_until_relogin_restores_credent
         .await;
     assert_eq!(code, 200, "{body}");
     assert_eq!(body["cpr_voided"], true);
+    assert_eq!(body["all_requested"], true);
 
     let (_, status_res) = peer
         .api("GET", "api/login/status", "id=acct_a", None, &mut host)

@@ -187,12 +187,16 @@ fn auto_sign_out_message(account: &AuthRuntimeAccount, event: &Notification) -> 
             one_line(&event.model, 100)
         ));
         if success {
-            let detail = if notice.signed_out == 0 {
-                "当前无在线设备可登出".to_owned()
+            let detail = if notice.signed_out > 0 {
+                if notice.cpr_voided {
+                    format!("已登出 {} 台设备（CPR 令牌已同步失效）", notice.signed_out)
+                } else {
+                    format!("已登出 {} 台设备", notice.signed_out)
+                }
             } else if notice.cpr_voided {
-                format!("已登出 {} 台设备（CPR 令牌已同步失效）", notice.signed_out)
+                "已向 ChatGPT 请求登出所有设备（CPR 令牌将同步失效）".to_owned()
             } else {
-                format!("已登出 {} 台设备", notice.signed_out)
+                "当前无在线设备可登出".to_owned()
             };
             lines.push(format!("结果：{detail}"));
         } else if let Some(error) = &notice.error {

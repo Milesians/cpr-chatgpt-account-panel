@@ -1,6 +1,6 @@
 [package]
 name = "cpr-chatgpt-account-panel"
-version = "0.3.16"
+version = "0.3.17"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 futures = { version = "0.3.31", default-features = false, features = ["std", "async-await"] }
-gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "e110812fe1b6726459ce709ec11e7cb4f59c9643", features = ["io"] }
+gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "8f13e01dc723aa819475e921c8bc2655e00089af", features = ["io"] }
 getrandom = "0.3.3"
 hex = "0.4.3"
 serde = { version = "1.0.228", features = ["derive"] }

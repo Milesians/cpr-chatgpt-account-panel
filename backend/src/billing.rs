@@ -1,16 +1,24 @@
-//! ChatGPT 订阅与账单：管理员点了才查，只发 GET
+//! ChatGPT 订阅与账单：管理员点了才查
 //!
-//! - `/backend-api/subscriptions?account_id=`：套餐、有效状态、到期、自动续费，以及
-//!   付款逾期时的 `became_delinquent_timestamp` / `grace_period_end_timestamp`
-//! - `/backend-api/payments/transaction-history?account_id=&limit=20[&cursor=]`：账单分页
+//! - 订阅：经 CPR 官方插件 SDK 服务 `accounts::GetSubscription`（对应管理 API
+//!   `GET /api/admin/accounts/subscription`）读取套餐、有效状态、到期、自动续费，以及付款逾期开始时间与宽限期截止时间，不触碰凭据明文
+//! - 账单：`/backend-api/payments/transaction-history?account_id=&limit=20[&cursor=]`（只发 GET）
 //!
 //! 发票只给 HTTPS 的 `invoice.stripe.com/i/` 链接，令牌不会发给 Stripe 或回到浏览器
 
+use gateway_plugin_sdk::{
+    call::{
+        host::LogLevel,
+        services::{ServiceError, accounts::ProviderSubscription},
+    },
+    client::HostClient,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::chatgpt::{Problem, Session, encode};
 use crate::clock::{now_ms, parse_rfc3339};
+use crate::host;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subscription {
@@ -140,36 +148,72 @@ fn moment(v: Option<&Value>) -> Option<i64> {
     }
 }
 
-/// `subscriptions` 的回答
+/// 将 CPR 插件 SDK `accounts::GetSubscription` 返回的官方订阅结构转换为面板订阅模型
+///
+/// 优先使用 CPR 已解析的标准字段，缺失时可从同次查询返回的 `upstream` 对象回退读取兼容字段。
 ///
 /// # Errors
-/// 不是预期的 JSON、账号对不上或套餐、到期时间无法识别时返回错误
-pub fn parse_subscription(body: &[u8], workspace: &str, now: i64) -> Result<Subscription, Problem> {
+/// 套餐名称不合法、到期时间无法识别或响应中缺少任何可用订阅事实时返回错误
+pub fn subscription_from_provider(
+    raw: &ProviderSubscription,
+    now: i64,
+) -> Result<Subscription, Problem> {
     let bad = |m: &str| Problem::new("invalid_response", m);
-    let v: Value = serde_json::from_slice(body).map_err(|_| bad("ChatGPT 返回了无法识别的数据"))?;
-    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default();
-    let b = |k: &str| v.get(k).and_then(Value::as_bool);
-    if !s("account_id").is_empty() && s("account_id") != workspace {
-        return Err(Problem::new(
-            "account_mismatch",
-            "订阅响应与当前账号不一致，已拒绝使用",
-        ));
-    }
-    let plan = s("plan_type");
-    if !plan_name(plan) {
+    let raw_plan = raw
+        .plan_type
+        .as_deref()
+        .or_else(|| raw.upstream.get("plan_type").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(p) = raw_plan
+        && !plan_name(p)
+    {
         return Err(bad("上游未返回可识别的套餐信息"));
     }
-    let expires = match v.get("active_until") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(t)) if t.is_empty() => None,
-        Some(Value::String(t)) => {
-            Some(parse_rfc3339(t).ok_or_else(|| bad("上游返回的订阅到期时间无法识别"))?)
-        }
-        Some(_) => return Err(bad("上游返回的订阅到期时间无法识别")),
+    let expires = match raw.expires_at.as_deref().map(str::trim) {
+        Some("") | None => match raw.upstream.get("active_until") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(t)) if t.trim().is_empty() => None,
+            Some(Value::String(t)) => {
+                Some(parse_rfc3339(t.trim()).ok_or_else(|| bad("上游返回的订阅到期时间无法识别"))?)
+            }
+            Some(_) => return Err(bad("上游返回的订阅到期时间无法识别")),
+        },
+        Some(t) => Some(parse_rfc3339(t).ok_or_else(|| bad("上游返回的订阅到期时间无法识别"))?),
     };
-    let active = b("is_active");
-    let delinquent = b("is_delinquent");
-    let status = if plan == "free" {
+    let active = raw
+        .is_active
+        .or_else(|| raw.upstream.get("is_active").and_then(Value::as_bool));
+    let delinquent = raw
+        .is_delinquent
+        .or_else(|| raw.upstream.get("is_delinquent").and_then(Value::as_bool));
+    let will_renew = raw
+        .will_renew
+        .or_else(|| raw.upstream.get("will_renew").and_then(Value::as_bool));
+    let raw_grace = raw
+        .grace_ends_at
+        .as_deref()
+        .and_then(|s| parse_rfc3339(s.trim()))
+        .or_else(|| moment(raw.upstream.get("grace_period_end_timestamp")))
+        .or_else(|| moment(raw.upstream.get("grace_period_ends_at")));
+    let raw_delinquent_since = raw
+        .delinquent_since
+        .as_deref()
+        .and_then(|s| parse_rfc3339(s.trim()))
+        .or_else(|| moment(raw.upstream.get("became_delinquent_timestamp")))
+        .or_else(|| moment(raw.upstream.get("delinquent_since")));
+
+    if raw_plan.is_none()
+        && expires.is_none()
+        && active.is_none()
+        && delinquent.is_none()
+        && raw_grace.is_none()
+    {
+        return Err(bad("上游未返回可识别的套餐信息"));
+    }
+
+    let plan = raw_plan.unwrap_or("unknown");
+    let status = if plan.eq_ignore_ascii_case("free") {
         "free"
     } else if delinquent == Some(true) {
         "past_due"
@@ -188,24 +232,76 @@ pub fn parse_subscription(body: &[u8], workspace: &str, now: i64) -> Result<Subs
             None => "unknown",
         }
     };
-    let raw_grace = moment(v.get("grace_period_end_timestamp"))
-        .or_else(|| moment(v.get("grace_period_ends_at")));
     // 仅当仍在逾期，或上游未明确给出 is_delinquent=false 且宽限期在未来时保留；
     // 只要明确 is_delinquent=false，即使保留了旧宽限期时间戳也视为已恢复
     let grace_ends_at_ms = raw_grace
         .filter(|&g| status == "past_due" || (delinquent.is_none() && status != "free" && g > now));
-    let delinquent_since_ms = moment(v.get("became_delinquent_timestamp"))
-        .or_else(|| moment(v.get("delinquent_since")))
-        .filter(|_| status == "past_due" || grace_ends_at_ms.is_some());
+    let delinquent_since_ms =
+        raw_delinquent_since.filter(|_| status == "past_due" || grace_ends_at_ms.is_some());
+    let checked_at_ms = parse_rfc3339(raw.observed_at.trim()).unwrap_or(now);
     Ok(Subscription {
         plan_type: plan.to_owned(),
         status: status.to_owned(),
         expires_at_ms: expires,
-        will_renew: b("will_renew"),
+        will_renew,
         delinquent_since_ms,
         grace_ends_at_ms,
-        checked_at_ms: now,
+        checked_at_ms,
     })
+}
+
+fn sanitize_service_message(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect()
+}
+
+/// 将 CPR 公开服务错误归类为浏览器安全的 [`Problem`]
+#[must_use]
+pub fn service_error_problem(error: &ServiceError) -> Problem {
+    let msg = sanitize_service_message(&error.message);
+    let or_default = |fallback: &str| {
+        if msg.is_empty() {
+            fallback.to_owned()
+        } else {
+            msg.clone()
+        }
+    };
+    match error.kind.as_str() {
+        "not_found" if msg.contains("公开服务不存在") => Problem::new(
+            "host_callback",
+            "当前 CPR 版本不支持官方订阅查询服务，请升级 CPR 到 3.71.0 或更高版本",
+        ),
+        "not_found" => Problem::new("not_found", "CPR 里没有这个账号"),
+        "conflict" => Problem::new(
+            "credential_changed",
+            or_default("账号信息或代理绑定已变化，请重试"),
+        ),
+        "invalid" if msg.contains("不支持") => {
+            Problem::new("unsupported_account", "当前账号不支持官方订阅查询")
+        }
+        "invalid" => Problem::new("invalid_request", or_default("订阅查询参数无效")),
+        "rate_limited" => Problem::new("rate_limited", "ChatGPT 限制了查询频率，请稍后重试"),
+        "unauthorized" | "forbidden" => Problem::new(
+            "account_unavailable",
+            or_default("账号在 CPR 中无权查询订阅"),
+        ),
+        "unavailable" if msg.contains("刷新令牌") || msg.contains("凭据需要刷新") => {
+            Problem::new(
+                "token_expired",
+                "访问令牌已过期或需要刷新，等 CPR 自动刷新后再试",
+            )
+        }
+        "unavailable" | "bad_gateway" | "upstream_result_unknown" => Problem::new(
+            "upstream_unavailable",
+            or_default("CPR 订阅查询服务暂不可用，请稍后重试"),
+        ),
+        _ => Problem::new("host_callback", "宿主订阅查询未完成，请稍后重试"),
+    }
 }
 
 /// `transaction-history` 的一页
@@ -294,25 +390,29 @@ pub fn parse_history(body: &[u8], cursor: &str, now: i64) -> Result<History, Pro
     })
 }
 
-/// 查订阅
+/// 经 CPR 官方插件 SDK（`accounts::GetSubscription`）查订阅
 ///
 /// # Errors
-/// 账号不能查、上游拒绝或回答无法识别时返回错误
-pub async fn subscription(session: &Session<'_>) -> Result<Subscription, Problem> {
-    let body = session
-        .get(&format!(
-            "/backend-api/subscriptions?account_id={}",
-            encode(&session.workspace)
-        ))
-        .await?;
-    let sub = parse_subscription(&body, &session.workspace, now_ms())?;
-    if session.leaks(&sub.plan_type) {
-        return Err(Problem::new(
-            "invalid_response",
-            "上游未返回可识别的套餐信息",
-        ));
+/// 账号不能查、宿主服务拒绝、上游未返回有效订阅或字段无法识别时返回错误
+pub async fn subscription(host: &HostClient, account_id: &str) -> Result<Subscription, Problem> {
+    match host::subscription(host, account_id).await {
+        Ok(Some(raw)) => subscription_from_provider(&raw, now_ms()),
+        Ok(None) => Err(Problem::new(
+            "upstream_unavailable",
+            "CPR 未能读到该账号的订阅信息（上游失败、超时或账号状态变化），请稍后重试",
+        )),
+        Err(error) => {
+            let problem = service_error_problem(&error);
+            host::log(
+                host,
+                "subscription_service_failed",
+                LogLevel::Warn,
+                json!({"account_id": account_id, "kind": error.kind, "code": problem.code}),
+            )
+            .await;
+            Err(problem)
+        }
     }
-    Ok(sub)
 }
 
 /// 查第一页账单记录（不顺带查订阅）
@@ -360,7 +460,7 @@ pub async fn history(session: &Session<'_>, cursor: &str) -> Result<History, Pro
         Err(p) if p.stops_query() || p.code == "account_mismatch" => return Err(p),
         Err(p) => Err(p),
     };
-    let sub = match subscription(session).await {
+    let sub = match subscription(session.host(), &session.account.account_id).await {
         Ok(s) => Ok(s),
         Err(p) if p.code == "account_mismatch" => return Err(p),
         Err(p) if p.stops_query() && hist.is_err() => return Err(p),
@@ -546,65 +646,156 @@ impl LastPayment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Map;
 
     const NOW: i64 = 1_800_000_000_000;
 
+    fn provider_sub(raw: Value) -> ProviderSubscription {
+        let upstream = raw.as_object().cloned().unwrap_or_else(Map::new);
+        let s = |k: &str| upstream.get(k).and_then(Value::as_str).map(str::to_owned);
+        let b = |k: &str| upstream.get(k).and_then(Value::as_bool);
+        ProviderSubscription {
+            starts_at: s("active_start"),
+            expires_at: s("active_until"),
+            plan_type: s("plan_type"),
+            is_active: b("is_active"),
+            is_delinquent: b("is_delinquent"),
+            delinquent_since: s("delinquent_since"),
+            grace_ends_at: s("grace_ends_at"),
+            will_renew: b("will_renew"),
+            billing_period: s("billing_period"),
+            billing_currency: s("billing_currency"),
+            observed_at: s("observed_at").unwrap_or_else(|| "2027-01-15T08:00:00Z".to_owned()),
+            upstream,
+        }
+    }
+
     #[test]
     fn subscription_states() {
-        let p = |b: &str| parse_subscription(b.as_bytes(), "ws", NOW).unwrap();
-        assert_eq!(p(r#"{"plan_type":"free"}"#).status, "free");
-        let s = p(
-            r#"{"account_id":"ws","plan_type":"plus","is_active":true,"is_delinquent":true,
-            "active_until":"2027-01-01T00:00:00Z","became_delinquent_timestamp":1799000000,
-            "grace_period_end_timestamp":"2027-01-08T00:00:00Z"}"#,
-        );
+        let p = |raw: Value| subscription_from_provider(&provider_sub(raw), NOW).unwrap();
+        assert_eq!(p(json!({"plan_type": "free"})).status, "free");
+        let s = p(json!({
+            "plan_type": "plus",
+            "is_active": true,
+            "is_delinquent": true,
+            "active_until": "2027-01-01T00:00:00Z",
+            "delinquent_since": "2027-01-03T18:13:20Z",
+            "grace_ends_at": "2027-01-08T00:00:00Z",
+            "will_renew": true
+        }));
         assert_eq!(s.status, "past_due");
-        assert_eq!(s.delinquent_since_ms, Some(1_799_000_000_000));
-        assert!(s.grace_ends_at_ms.is_some());
+        assert_eq!(s.delinquent_since_ms, parse_rfc3339("2027-01-03T18:13:20Z"));
+        assert_eq!(s.grace_ends_at_ms, parse_rfc3339("2027-01-08T00:00:00Z"));
+        assert_eq!(s.will_renew, Some(true));
+        // 上游时间字段仅在 upstream 对象里（如 Unix 秒/毫秒）时也能回退解析
+        let from_upstream = p(json!({
+            "plan_type": "plus",
+            "is_active": true,
+            "is_delinquent": true,
+            "became_delinquent_timestamp": 1_799_000_000_i64,
+            "grace_period_end_timestamp": 1_900_000_000_000_i64
+        }));
+        assert_eq!(from_upstream.delinquent_since_ms, Some(1_799_000_000_000));
+        assert_eq!(from_upstream.grace_ends_at_ms, Some(1_900_000_000_000));
         assert_eq!(
-            p(r#"{"plan_type":"plus","is_active":false,"active_until":"2020-01-01T00:00:00Z"}"#)
+            p(json!({"plan_type": "plus", "is_active": false, "active_until": "2020-01-01T00:00:00Z"}))
                 .status,
             "expired"
         );
         assert_eq!(
-            p(r#"{"plan_type":"plus","active_until":"2099-01-01T00:00:00Z"}"#).status,
+            p(json!({"plan_type": "plus", "active_until": "2099-01-01T00:00:00Z"})).status,
             "active"
         );
-        assert_eq!(p(r#"{"plan_type":"plus"}"#).status, "unknown");
+        assert_eq!(p(json!({"plan_type": "plus"})).status, "unknown");
+        // 缺少 plan_type 但有有效周期结束时间时仍可正常识别，不丢弃订阅信息
+        let no_plan = p(json!({"active_until": "2099-01-01T00:00:00Z"}));
+        assert_eq!(no_plan.plan_type, "unknown");
+        assert_eq!(no_plan.status, "active");
         // 认不出的时间格式只丢掉那一项
         assert_eq!(
-            p(r#"{"plan_type":"plus","grace_period_end_timestamp":"soon"}"#).grace_ends_at_ms,
+            p(json!({"plan_type": "plus", "grace_period_end_timestamp": "soon"})).grace_ends_at_ms,
             None
         );
         // 明确 is_delinquent=false 时，即使保留了旧宽限期时间戳也视为已恢复；未给出 is_delinquent 且在未来时仍保留
         assert_eq!(
-            p(r#"{"plan_type":"plus","is_active":true,"is_delinquent":false,"grace_period_end_timestamp":1700000000}"#)
-                .grace_ends_at_ms,
+            p(json!({
+                "plan_type": "plus",
+                "is_active": true,
+                "is_delinquent": false,
+                "grace_ends_at": "2023-11-14T22:13:20Z"
+            }))
+            .grace_ends_at_ms,
             None
         );
         assert_eq!(
-            p(r#"{"plan_type":"plus","is_active":true,"is_delinquent":false,"grace_period_end_timestamp":1900000000000}"#)
-                .grace_ends_at_ms,
+            p(json!({
+                "plan_type": "plus",
+                "is_active": true,
+                "is_delinquent": false,
+                "grace_ends_at": "2030-03-17T17:46:40Z"
+            }))
+            .grace_ends_at_ms,
             None
         );
         assert_eq!(
-            p(r#"{"plan_type":"plus","is_active":true,"grace_period_end_timestamp":1900000000000}"#)
-                .grace_ends_at_ms,
+            p(json!({
+                "plan_type": "plus",
+                "is_active": true,
+                "grace_period_end_timestamp": 1_900_000_000_000_i64
+            }))
+            .grace_ends_at_ms,
             Some(1_900_000_000_000)
         );
     }
 
     #[test]
-    fn subscription_rejects_other_account_and_odd_plan() {
-        assert_eq!(
-            parse_subscription(br#"{"account_id":"x","plan_type":"plus"}"#, "ws", NOW)
-                .unwrap_err()
-                .code,
-            "account_mismatch"
-        );
-        assert!(parse_subscription(br#"{"plan_type":"<b>"}"#, "ws", NOW).is_err());
+    fn subscription_rejects_empty_or_malformed_provider_data() {
+        assert!(subscription_from_provider(&provider_sub(json!({})), NOW).is_err());
         assert!(
-            parse_subscription(br#"{"plan_type":"plus","active_until":5}"#, "ws", NOW).is_err()
+            subscription_from_provider(&provider_sub(json!({"plan_type": "<b>"})), NOW).is_err()
+        );
+        assert!(
+            subscription_from_provider(
+                &provider_sub(json!({"plan_type": "plus", "active_until": 5})),
+                NOW
+            )
+            .is_err()
+        );
+        let mut bad_expires = provider_sub(json!({"plan_type": "plus"}));
+        bad_expires.expires_at = Some("not-a-date".to_owned());
+        assert!(subscription_from_provider(&bad_expires, NOW).is_err());
+    }
+
+    #[test]
+    fn service_error_maps_known_kinds() {
+        let err = |kind: &str, message: &str| ServiceError {
+            kind: kind.to_owned(),
+            message: message.to_owned(),
+            details: None,
+        };
+        assert_eq!(
+            service_error_problem(&err("not_found", "公开服务不存在：accounts.subscription")).code,
+            "host_callback"
+        );
+        assert_eq!(
+            service_error_problem(&err("not_found", "账号不存在")).code,
+            "not_found"
+        );
+        assert_eq!(
+            service_error_problem(&err("conflict", "账号代理绑定已变化或不可用")).code,
+            "credential_changed"
+        );
+        assert_eq!(
+            service_error_problem(&err("invalid", "该服务商不支持此操作")).code,
+            "unsupported_account"
+        );
+        assert_eq!(
+            service_error_problem(&err("unavailable", "请先刷新令牌")).code,
+            "token_expired"
+        );
+        assert_eq!(
+            service_error_problem(&err("rate_limited", "too many requests")).code,
+            "rate_limited"
         );
     }
 
@@ -669,9 +860,14 @@ mod tests {
 
     #[test]
     fn last_payment_keeps_subscription_grace_even_without_transactions() {
-        let sub = parse_subscription(
-            br#"{"plan_type":"team","is_active":true,"is_delinquent":true,"became_delinquent_timestamp":1799000000,"grace_period_end_timestamp":1801000000}"#,
-            "ws",
+        let sub = subscription_from_provider(
+            &provider_sub(json!({
+                "plan_type": "team",
+                "is_active": true,
+                "is_delinquent": true,
+                "became_delinquent_timestamp": 1_799_000_000_i64,
+                "grace_period_end_timestamp": 1_801_000_000_i64
+            })),
             NOW,
         )
         .unwrap();
@@ -689,9 +885,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.created_at_ms, Some(1_790_000_000_000));
-        let recovered = parse_subscription(
-            br#"{"plan_type":"plus","is_active":true,"is_delinquent":false}"#,
-            "ws",
+        let recovered = subscription_from_provider(
+            &provider_sub(json!({"plan_type": "plus", "is_active": true, "is_delinquent": false})),
             NOW,
         )
         .unwrap();
@@ -729,9 +924,15 @@ mod tests {
             delinquent_since_ms: Some(1_790_000_000_000),
             grace_ends_at_ms: Some(1_900_000_000_000),
         };
-        let recovered = parse_subscription(
-            br#"{"plan_type":"plus","is_active":true,"is_delinquent":false,"active_until":"2027-01-20T00:00:00Z","will_renew":true,"grace_period_end_timestamp":1900000000}"#,
-            "ws",
+        let recovered = subscription_from_provider(
+            &provider_sub(json!({
+                "plan_type": "plus",
+                "is_active": true,
+                "is_delinquent": false,
+                "active_until": "2027-01-20T00:00:00Z",
+                "will_renew": true,
+                "grace_period_end_timestamp": 1_900_000_000_i64
+            })),
             NOW,
         )
         .unwrap();

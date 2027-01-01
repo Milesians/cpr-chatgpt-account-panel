@@ -1,26 +1,26 @@
-//! 登录设备：ChatGPT 设置页列出的这个登录的设备（`GET /backend-api/accounts/sessions`），
-//! 以及登出（`POST /backend-api/accounts/sessions/revoke`）。都是 ChatGPT 的内部接口，
-//! 回答不像设置页的就拒绝，不猜
+//! 登录设备管理：经 CPR 官方管理接口读取与登出账号登录设备
 //!
-//! 会话 ID 不出这个模块：页面只拿它的哈希；登出前重新列一次、按哈希找，所以只能登出现在
-//! 列着的设备。CPR 自己令牌所在的会话（`is_current_device`，或令牌 claims 里的
-//! `session_id`）不能单独登出，否则 CPR 的令牌就失效了；“登出所有设备”会连它一起登出，
-//! 放在最后，之后要重新登录写回 CPR
+//! - 列表：`GET /api/admin/accounts/devices?accountId=...`
+//! - 登出：`POST /api/admin/accounts/devices/sign-out`（`scope: "one"` 单台、`scope: "all"` 经官方
+//!   `logout_all` 全部登出）
+//! - 登出其他设备：基于官方列表与单台登出，逐台执行前复核 `version`、CPR 当前会话与设备集合未变化
+//!
+//! 插件不再读取 `access_token` 或拆解 JWT `session_id`，设备哈希与 Desktop WebView 请求头均由 CPR 统一维护
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use gateway_plugin_sdk::client::HostClient;
+use serde::Serialize;
 
-use crate::chatgpt::{Problem, Session};
-use crate::clock::now_ms;
-
-const MAX_DEVICES: usize = 500;
+use crate::admin::{
+    AccountDeviceData, AccountDevicesData, Admin, AdminError, DeviceSignOutProblemData,
+};
+use crate::chatgpt::Problem;
+use crate::clock::{now_ms, parse_rfc3339};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Device {
-    /// 登出时用来指认设备；不是会话 ID
+    /// 登出时用来指认设备（CPR 签发的 64 位 SHA-256 哈希，不含上游会话 ID）
     pub id: String,
     pub name: String,
     pub platform: String,
@@ -32,10 +32,12 @@ pub struct Device {
     pub in_use: bool,
     /// 受信任的设备免二次验证
     pub trusted: bool,
-    /// 受信任但已经没有会话的设备，没什么可登出的
+    /// 已登出或不可单独登出的历史记录
     pub signed_out: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_signed_in_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub location: String,
     pub city: String,
     pub region: String,
     pub country: String,
@@ -43,258 +45,298 @@ pub struct Device {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Devices {
+    /// CPR 列表版本号（64 位 SHA-256 哈希，用于登出时的凭据版本一致性校验）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
     pub devices: Vec<Device>,
     /// 恰好一台是 CPR 的会话：只有这时才能一起登出其他设备
     pub in_use_known: bool,
     pub checked_at_ms: i64,
 }
 
-/// 一台设备和它的会话 ID（会话 ID 只留在这里）
-#[derive(Debug, Clone)]
-pub struct Listed {
-    pub device: Device,
-    session: String,
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct AllSignedOut {
+    pub signed_out: usize,
+    /// CPR 自己的会话也登出了：它的令牌不能用了，要重新登录写回 CPR
+    pub cpr_voided: bool,
+    /// 已由 CPR 经官方 `logout_all` 请求全局登出（由上游异步传播）
+    #[serde(default)]
+    pub all_requested: bool,
 }
 
-#[derive(Deserialize)]
-struct App {
-    #[serde(default)]
-    client_type: String,
-    #[serde(default)]
-    client_name: String,
+/// CPR 设备 ID 与列表版本均为 64 位十六进制 SHA-256 摘要
+#[must_use]
+pub fn valid_hash(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-#[derive(Deserialize)]
-struct Row {
-    session_id: Option<String>,
-    #[serde(default)]
-    display_name: String,
-    #[serde(default)]
-    device_model: String,
-    #[serde(default)]
-    platform: String,
-    is_current_device: Option<bool>,
-    #[serde(default)]
-    is_trusted_device: bool,
-    #[serde(default)]
-    last_signed_in_timestamp_second: f64,
-    #[serde(default)]
-    last_signed_in_city: String,
-    #[serde(default)]
-    last_signed_in_region_code: String,
-    #[serde(default)]
-    last_signed_in_country: String,
-    #[serde(default)]
-    app_sessions: Vec<App>,
+fn device_in_use(d: &AccountDeviceData) -> bool {
+    d.current || d.credential_session
 }
 
-/// 短而可打印的显示文字，别的变成空
-fn label(s: &str, fallback: &str) -> String {
-    let s = if s.trim().is_empty() { fallback } else { s }.trim();
-    if s.len() > 120 || s.chars().any(char::is_control) {
-        String::new()
-    } else {
-        s.to_owned()
-    }
-}
-
-fn valid_session(sid: &str) -> bool {
-    sid.len() <= 512 && sid.bytes().all(|b| b > b' ' && b != 0x7f)
-}
-
-fn hash(prefix: &str, s: &str) -> String {
-    let sum = Sha256::digest(format!("{prefix}{s}").as_bytes());
-    hex::encode(&sum[..12])
-}
-
-fn invalid() -> Problem {
-    Problem::new("invalid_response", "ChatGPT 返回了无法识别的设备列表")
-}
-
-/// 设备列表的回答；`token_session` 是令牌 claims 里的会话 ID（可能为空）
-///
-/// # Errors
-/// 回答不像设置页的（有分页、缺字段、会话 ID 重复或不合法、太多）时返回错误
-pub fn parse(body: &[u8], token_session: &str) -> Result<Vec<Listed>, Problem> {
-    let v: BTreeMap<String, Value> = serde_json::from_slice(body).map_err(|_| invalid())?;
-    // 设置页只读一页；有分页的迹象说明这一页不全
-    for k in ["has_more", "next_cursor", "cursor", "pagination"] {
-        if v.get(k).is_some_and(|x| {
-            !matches!(x, Value::Null | Value::Bool(false)) && x != &json!("") && x != &json!(0)
-        }) {
-            return Err(invalid());
-        }
-    }
-    let rows: Vec<Row> = v
-        .get("devices")
-        .cloned()
-        .and_then(|d| serde_json::from_value(d).ok())
-        .ok_or_else(invalid)?;
-    if rows.len() > MAX_DEVICES {
-        return Err(invalid());
-    }
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let current = r.is_current_device.ok_or_else(invalid)?;
-        let sid = r
-            .session_id
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        if sid.is_empty() && (current || !r.is_trusted_device) {
-            return Err(invalid());
-        }
-        if !sid.is_empty() && (!valid_session(&sid) || !seen.insert(sid.clone())) {
-            return Err(invalid());
-        }
-        let name = label(&r.display_name, &r.device_model);
-        let platform = label(&r.platform, "");
-        let mut apps: Vec<String> = Vec::new();
-        for a in &r.app_sessions {
-            let n = label(&a.client_name, "");
-            if a.client_type == "site"
-                || n.is_empty()
-                || apps.iter().any(|x| x.eq_ignore_ascii_case(&n))
-            {
-                continue;
+/// 将 CPR 管理接口返回的设备列表转换为面板模型
+#[must_use]
+pub fn from_admin(data: AccountDevicesData, fallback_now: i64) -> Devices {
+    let checked_at_ms = data
+        .checked_at
+        .as_deref()
+        .and_then(|s| parse_rfc3339(s.trim()))
+        .unwrap_or(fallback_now);
+    let mut in_use_count = 0usize;
+    let devices = data
+        .devices
+        .into_iter()
+        .map(|d| {
+            let in_use = device_in_use(&d);
+            if in_use {
+                in_use_count += 1;
             }
-            apps.push(n);
-        }
-        let ts = r.last_signed_in_timestamp_second;
-        let id = if sid.is_empty() {
-            format!("x{}", hash("signed-out:", &format!("{name}|{platform}")))
-        } else {
-            hash("device:", &sid)
-        };
-        out.push(Listed {
-            device: Device {
-                id,
-                in_use: !sid.is_empty()
-                    && (current || (!token_session.is_empty() && sid == token_session)),
-                name,
-                platform,
-                apps,
-                current,
-                trusted: r.is_trusted_device,
-                signed_out: sid.is_empty(),
-                #[allow(clippy::cast_possible_truncation)]
-                last_signed_in_ms: (ts > 0.0 && ts < 1e11).then_some((ts * 1000.0) as i64),
-                city: label(&r.last_signed_in_city, ""),
-                region: label(&r.last_signed_in_region_code, ""),
-                country: label(&r.last_signed_in_country, ""),
-            },
-            session: sid,
-        });
+            let signed_out = !d.can_sign_out && !in_use;
+            Device {
+                id: d.id,
+                name: d.name,
+                platform: d.platform,
+                apps: d.apps,
+                current: d.current,
+                in_use,
+                trusted: d.trusted,
+                signed_out,
+                last_signed_in_ms: d
+                    .signed_in_at
+                    .as_deref()
+                    .and_then(|s| parse_rfc3339(s.trim())),
+                location: d.location,
+                city: String::new(),
+                region: String::new(),
+                country: String::new(),
+            }
+        })
+        .collect();
+    Devices {
+        version: data.version,
+        devices,
+        in_use_known: in_use_count == 1,
+        checked_at_ms,
     }
-    Ok(out)
 }
 
-async fn list(session: &Session<'_>) -> Result<Vec<Listed>, Problem> {
-    let body = session.get("/backend-api/accounts/sessions").await?;
-    parse(&body, &session.token_session())
-}
-
-async fn revoke(session: &Session<'_>, sid: &str) -> Result<(), Problem> {
-    let body = session
-        .post_json(
-            "/backend-api/accounts/sessions/revoke",
-            &json!({"session_id": sid}),
-        )
-        .await?;
-    // 回答为空或是 JSON 都算确认；别的说明接口变了
-    if !body.iter().all(u8::is_ascii_whitespace) && serde_json::from_slice::<Value>(&body).is_err()
+fn strip_admin_prefix(raw: &str) -> &str {
+    if let Some((_, rest)) = raw.split_once("）：")
+        && !rest.trim().is_empty()
     {
-        return Err(unconfirmed(
-            "ChatGPT 对登出请求的回答无法识别，请刷新设备列表核对",
+        return rest.trim();
+    }
+    raw.trim()
+}
+
+/// 将 CPR 管理接口的 HTTP 失败映射为面板 [`Problem`]
+#[must_use]
+pub fn admin_error_problem(error: &AdminError) -> Problem {
+    let msg = strip_admin_prefix(&error.message);
+    let or_default = |fallback: &str| {
+        if msg.is_empty() {
+            fallback.to_owned()
+        } else {
+            msg.to_owned()
+        }
+    };
+    match error.status {
+        Some(404) => Problem::new("not_found", or_default("CPR 里没有这个账号")),
+        Some(400) if msg.contains("不支持") => Problem::new(
+            "unsupported_account",
+            or_default("该账号不支持登录设备管理"),
+        ),
+        Some(400) => Problem::new("invalid_request", or_default("设备操作参数无效")),
+        Some(401 | 403) => Problem::new(
+            "account_unavailable",
+            or_default("CPR 拒绝了登录设备管理请求（没有权限）"),
+        ),
+        Some(409) => Problem::new(
+            "devices_changed",
+            or_default("账号凭据已变化，请重新打开登录设备"),
+        ),
+        Some(429) => Problem::new("rate_limited", "ChatGPT 限制了查询频率，请稍后重试"),
+        Some(503) if msg.contains("凭据已失效") => Problem::new(
+            "oauth_unauthorized",
+            or_default("账号凭据已失效，请重新授权"),
+        ),
+        Some(503) if msg.contains("刷新凭据") || msg.contains("已过期") => Problem::new(
+            "token_expired",
+            or_default("账号凭据已过期，请刷新凭据或重新授权"),
+        ),
+        _ => Problem::new(
+            "upstream_unavailable",
+            or_default("读取或操作登录设备失败，请稍后重试"),
+        ),
+    }
+}
+
+/// 将 CPR `POST /api/admin/accounts/devices/sign-out` 返回的 `problem` 映射为面板 [`Problem`]
+#[must_use]
+pub fn sign_out_problem(problem: &DeviceSignOutProblemData) -> Problem {
+    let message = problem.message.trim();
+    let msg = |fallback: &str| {
+        if message.is_empty() {
+            fallback.to_owned()
+        } else {
+            message.to_owned()
+        }
+    };
+    match problem.code.as_str() {
+        "device_missing" => Problem::new("device_not_found", msg("设备列表已变化，请刷新后重试")),
+        "current_protected" => Problem::new(
+            "device_in_use",
+            msg("这是 CPR 正在使用的登录，不能单独登出"),
+        ),
+        "account_changed" => {
+            Problem::new("devices_changed", msg("账号凭据已变化，请重新打开登录设备"))
+        }
+        "cpr_voided_early" => Problem::new(
+            "cpr_voided_early",
+            msg("账号凭据已失效，操作已停止，请重新授权"),
+        ),
+        "sign_out_unconfirmed" | "request_unconfirmed" => Problem::new(
+            "revoke_unconfirmed",
+            msg("尚未确认设备登出结果，请刷新列表核对"),
+        ),
+        "sessions_unavailable" => {
+            Problem::new("unsupported_account", msg("该账号暂不支持登录设备管理"))
+        }
+        "invalid_response" => {
+            Problem::new("invalid_response", msg("ChatGPT 返回了无法识别的设备列表"))
+        }
+        _ => Problem::new(
+            "upstream_unavailable",
+            msg("ChatGPT 未接受设备请求，操作已停止"),
+        ),
+    }
+}
+
+async fn fetch_devices(host: &HostClient, account_id: &str) -> Result<AccountDevicesData, Problem> {
+    let data = Admin::new(host)
+        .account_devices(account_id)
+        .await
+        .map_err(|e| admin_error_problem(&e))?;
+    if !valid_hash(&data.version) {
+        return Err(Problem::new(
+            "invalid_response",
+            "CPR 返回的设备列表版本号无效，请确认 CPR 版本为 3.71.0 或更高",
         ));
     }
-    Ok(())
+    Ok(data)
 }
 
-fn unconfirmed(message: &str) -> Problem {
-    Problem::new("revoke_unconfirmed", message)
-}
-
-/// 列出设备
+/// 列出设备（经 CPR 官方 `GET /api/admin/accounts/devices`）
 ///
 /// # Errors
-/// 账号不能查、上游拒绝或回答无法识别时返回错误
-pub async fn devices(session: &Session<'_>) -> Result<Devices, Problem> {
-    let all = list(session).await?;
-    let in_use = all.iter().filter(|d| d.device.in_use).count();
-    Ok(Devices {
-        devices: all.into_iter().map(|d| d.device).collect(),
-        in_use_known: in_use == 1,
-        checked_at_ms: now_ms(),
-    })
+/// 账号不能查、CPR 拒绝或上游回答无法识别时返回错误
+pub async fn devices(host: &HostClient, account_id: &str) -> Result<Devices, Problem> {
+    let data = fetch_devices(host, account_id).await?;
+    Ok(from_admin(data, now_ms()))
 }
 
-/// 登出一台设备（按页面拿到的 ID）
+/// 登出一台设备（按 CPR 返回的设备哈希 ID）
+///
+/// 若调用方未提供列表 `version`，会先向 CPR 重新读取一次列表并校验目标设备。
 ///
 /// # Errors
-/// 设备不在列表里、是 CPR 的会话、已经登出、上游拒绝或登出后仍列着时返回错误
-pub async fn sign_out(session: &Session<'_>, device: &str) -> Result<(), Problem> {
-    let all = list(session).await?;
-    let Some(target) = all.iter().find(|d| d.device.id == device) else {
+/// 设备不在列表里、是 CPR 的会话、已经登出、版本变化或上游未确认时返回错误
+pub async fn sign_out(
+    host: &HostClient,
+    account_id: &str,
+    device: &str,
+    version: Option<&str>,
+) -> Result<(), Problem> {
+    if !valid_hash(device) {
         return Err(Problem::new(
             "device_not_found",
             "设备列表已变化，请刷新后重试",
         ));
+    }
+    let resolved_version = match version.filter(|v| valid_hash(v)) {
+        Some(v) => v.to_owned(),
+        None => {
+            let listed = fetch_devices(host, account_id).await?;
+            let Some(target) = listed.devices.iter().find(|d| d.id == device) else {
+                return Err(Problem::new(
+                    "device_not_found",
+                    "设备列表已变化，请刷新后重试",
+                ));
+            };
+            if device_in_use(target) {
+                return Err(Problem::new(
+                    "device_in_use",
+                    "这是 CPR 正在使用的登录，不能单独登出",
+                ));
+            }
+            if !target.can_sign_out {
+                return Err(Problem::new("device_signed_out", "这台设备已经登出"));
+            }
+            listed.version
+        }
     };
-    if target.device.in_use {
-        return Err(Problem::new(
-            "device_in_use",
-            "这是 CPR 正在使用的登录，不能单独登出",
-        ));
-    }
-    if target.session.is_empty() {
-        return Err(Problem::new("device_signed_out", "这台设备已经登出"));
-    }
-    revoke(session, &target.session).await?;
-    let after = list(session)
+    let result = Admin::new(host)
+        .sign_out_device_one(account_id, &resolved_version, device)
         .await
-        .map_err(|_| unconfirmed("已发出登出请求，但未能确认结果，请刷新设备列表核对"))?;
-    if after.iter().any(|d| d.session == target.session) {
-        return Err(unconfirmed("ChatGPT 仍列出这台设备，请刷新设备列表核对"));
+        .map_err(|e| admin_error_problem(&e))?;
+    if let Some(problem) = &result.problem {
+        return Err(sign_out_problem(problem));
+    }
+    if result.completed == 0 {
+        return Err(Problem::new(
+            "revoke_unconfirmed",
+            "尚未确认该设备登出，请稍后刷新列表核对",
+        ));
     }
     Ok(())
 }
 
 /// 登出 CPR 会话以外的全部设备；CPR 的会话必须能唯一确定。返回登出了几台
 ///
+/// 底层全部经 CPR 官方 `GET /api/admin/accounts/devices` 与 `scope: "one"` 执行，
+/// 每登出一台前复核 `version`、CPR 会话仍在且未出现新登录设备。
+///
 /// # Errors
-/// 认不出 CPR 的会话、中途列表变化（出现新设备或 CPR 的会话不在了）、上游拒绝或登出后
-/// 仍有别的设备时返回错误（附已登出的台数）
-pub async fn sign_out_others(session: &Session<'_>) -> Result<usize, (usize, Problem)> {
+/// 认不出 CPR 的会话、中途列表变化或上游拒绝时返回错误（附已登出的台数）
+pub async fn sign_out_others(
+    host: &HostClient,
+    account_id: &str,
+) -> Result<usize, (usize, Problem)> {
     let unknown = || {
         Problem::new(
             "in_use_unknown",
             "无法确定 CPR 正在使用哪个登录，请逐台登出",
         )
     };
-    let all = list(session).await.map_err(|p| (0, p))?;
+    let initial = fetch_devices(host, account_id).await.map_err(|p| (0, p))?;
+    let version = initial.version.clone();
     let mut keep = None;
     let mut others = BTreeSet::new();
-    for d in &all {
-        if d.device.in_use {
+    for d in &initial.devices {
+        if device_in_use(d) {
             if keep.is_some() {
                 return Err((0, unknown()));
             }
-            keep = Some(d.session.clone());
-        } else if !d.session.is_empty() {
-            others.insert(d.session.clone());
+            keep = Some(d.id.clone());
+        } else if d.can_sign_out {
+            others.insert(d.id.clone());
         }
     }
     let keep = keep.ok_or_else(|| (0, unknown()))?;
-    let mut done = 0;
-    for sid in &others {
-        // 中途新登录的设备不擅自登出，CPR 的会话也必须还在
-        let now = list(session)
-            .await
-            .map_err(|_| (done, unconfirmed("登出中途无法读取设备列表，请刷新核对")))?;
-        if changed(&now, &keep, &others) {
+    if others.is_empty() {
+        return Ok(0);
+    }
+
+    let admin = Admin::new(host);
+    let mut done = 0usize;
+    for target in &others {
+        let now = fetch_devices(host, account_id).await.map_err(|_| {
+            (
+                done,
+                Problem::new("revoke_unconfirmed", "登出中途无法读取设备列表，请刷新核对"),
+            )
+        })?;
+        if now.version != version || changed(&now.devices, &keep, &others) {
             return Err((
                 done,
                 Problem::new(
@@ -303,185 +345,216 @@ pub async fn sign_out_others(session: &Session<'_>) -> Result<usize, (usize, Pro
                 ),
             ));
         }
-        if !now.iter().any(|d| &d.session == sid) {
+        if !now
+            .devices
+            .iter()
+            .any(|d| &d.id == target && d.can_sign_out)
+        {
             continue;
         }
-        revoke(session, sid).await.map_err(|p| (done, p))?;
-        done += 1;
+        let result = admin
+            .sign_out_device_one(account_id, &version, target)
+            .await
+            .map_err(|e| (done, admin_error_problem(&e)))?;
+        if let Some(problem) = &result.problem {
+            return Err((done, sign_out_problem(problem)));
+        }
+        if result.completed == 0 {
+            return Err((
+                done,
+                Problem::new(
+                    "revoke_unconfirmed",
+                    "尚未确认该设备登出，请稍后刷新列表核对",
+                ),
+            ));
+        }
+        done += result.completed;
     }
-    let after = list(session).await.map_err(|_| {
+
+    let after = fetch_devices(host, account_id).await.map_err(|_| {
         (
             done,
-            unconfirmed("已发出登出请求，但未能确认结果，请刷新设备列表核对"),
+            Problem::new(
+                "revoke_unconfirmed",
+                "已发出登出请求，但未能确认结果，请刷新设备列表核对",
+            ),
         )
     })?;
-    if after
-        .iter()
-        .any(|d| !d.session.is_empty() && d.session != keep)
-    {
+    if after.devices.iter().any(|d| d.can_sign_out && d.id != keep) {
         return Err((
             done,
-            unconfirmed("ChatGPT 仍列出其他设备，请刷新设备列表核对"),
+            Problem::new(
+                "revoke_unconfirmed",
+                "ChatGPT 仍列出其他设备，请刷新设备列表核对",
+            ),
         ));
     }
     Ok(done)
 }
 
-fn changed(now: &[Listed], keep: &str, allowed: &BTreeSet<String>) -> bool {
+fn changed(now: &[AccountDeviceData], keep: &str, allowed: &BTreeSet<String>) -> bool {
     let mut kept = false;
     for d in now {
-        if d.session.is_empty() {
-            continue;
-        }
-        if d.session == keep {
-            kept = d.device.in_use;
-        } else if !allowed.contains(&d.session) {
+        if d.id == keep {
+            kept = device_in_use(d);
+        } else if (d.can_sign_out && !allowed.contains(&d.id)) || device_in_use(d) {
             return true;
         }
     }
     !kept
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct AllSignedOut {
-    pub signed_out: usize,
-    /// CPR 自己的会话也登出了：它的令牌不能用了，要重新登录写回 CPR
-    pub cpr_voided: bool,
-}
-
-/// 登出全部设备，连 CPR 的会话一起：先登出别的，CPR 的放最后（请求用的就是它的令牌）。
-/// 期间新登录的设备也登出；登出后还列着就停
+/// 登出全部设备（连同 CPR 当前会话）：经 CPR 官方 `scope: "all"` 调用 `POST /backend-api/accounts/logout_all`
+///
+/// 若调用方未提供 `version`，会先读取一次设备列表获取当前 `version`。
 ///
 /// # Errors
-/// 上游拒绝、令牌中途失效（CPR 的会话没认出来、跟着别的设备一起登出了）或设备一直
-/// 冒出来时返回错误（附已完成的部分）
-pub async fn sign_out_all(session: &Session<'_>) -> Result<AllSignedOut, (AllSignedOut, Problem)> {
-    let mut out = AllSignedOut::default();
-    let mut revoked = BTreeSet::new();
-    for _ in 0..=2 * MAX_DEVICES {
-        let now = match list(session).await {
-            Ok(now) => now,
-            // 令牌随它的会话一起没了，什么也读不到了
-            Err(_) if out.cpr_voided => return Ok(out),
-            Err(p) if out.signed_out == 0 => return Err((out, p)),
-            Err(p) if matches!(p.code, "token_revoked" | "oauth_unauthorized") => {
-                out.cpr_voided = true;
-                return Err((
-                    out,
-                    Problem::new(
-                        "cpr_voided_early",
-                        "CPR 的令牌已随某台设备登出而失效，可能还有设备没登出；请重新登录写回 CPR 后再查",
-                    ),
-                ));
-            }
-            Err(_) => {
-                return Err((out, unconfirmed("登出中途无法读取设备列表，请刷新核对")));
-            }
-        };
-        // 先挑不是 CPR 会话的
-        let next = now
-            .iter()
-            .filter(|d| !d.session.is_empty())
-            .min_by_key(|d| d.device.in_use);
-        let Some(next) = next else {
-            return Ok(out);
-        };
-        if !revoked.insert(next.session.clone()) {
-            return Err((
-                out,
-                unconfirmed("ChatGPT 仍列出已登出的设备，请刷新设备列表核对"),
-            ));
+/// CPR 拒绝、版本变化、凭据提前失效或上游未确认时返回错误（附已完成状态）
+pub async fn sign_out_all(
+    host: &HostClient,
+    account_id: &str,
+    version: Option<&str>,
+) -> Result<AllSignedOut, (AllSignedOut, Problem)> {
+    let resolved_version = match version.filter(|v| valid_hash(v)) {
+        Some(v) => v.to_owned(),
+        None => {
+            fetch_devices(host, account_id)
+                .await
+                .map_err(|p| (AllSignedOut::default(), p))?
+                .version
         }
-        revoke(session, &next.session)
-            .await
-            .map_err(|p| (out.clone(), p))?;
-        out.signed_out += 1;
-        if next.device.in_use {
-            out.cpr_voided = true;
-        }
+    };
+    let result = Admin::new(host)
+        .sign_out_all_devices(account_id, &resolved_version)
+        .await
+        .map_err(|e| (AllSignedOut::default(), admin_error_problem(&e)))?;
+    if let Some(problem) = &result.problem {
+        let out = AllSignedOut {
+            signed_out: result.completed,
+            cpr_voided: problem.code == "cpr_voided_early",
+            all_requested: result.all_requested,
+        };
+        return Err((out, sign_out_problem(problem)));
     }
-    Err((
-        out,
-        Problem::new("devices_changed", "设备不断出现新登录，已停止，请刷新核对"),
-    ))
+    if !result.all_requested {
+        return Err((
+            AllSignedOut {
+                signed_out: result.completed,
+                cpr_voided: false,
+                all_requested: false,
+            },
+            Problem::new(
+                "revoke_unconfirmed",
+                "ChatGPT 未确认登出所有设备，请刷新设备列表核对",
+            ),
+        ));
+    }
+    Ok(AllSignedOut {
+        signed_out: result.completed,
+        cpr_voided: true,
+        all_requested: true,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn body(rows: &Value) -> Vec<u8> {
-        serde_json::to_vec(&json!({"devices": rows})).unwrap()
+    fn hash(ch: char) -> String {
+        std::iter::repeat_n(ch, 64).collect()
     }
 
     #[test]
-    fn parses_devices_and_hides_sessions() {
-        let b = body(&json!([
-            {"session_id": "s1", "display_name": "MacBook", "platform": "macOS", "is_current_device": true,
-             "is_trusted_device": true, "last_signed_in_timestamp_second": 1_800_000_000.5,
-             "last_signed_in_city": "Tokyo", "app_sessions": [{"client_type": "app", "client_name": "Codex"},
-             {"client_type": "app", "client_name": "codex"}, {"client_type": "site", "client_name": "Web"}]},
-            {"session_id": "s2", "device_model": "iPhone", "is_current_device": false},
-            {"session_id": null, "display_name": "Old", "is_current_device": false, "is_trusted_device": true},
-        ]));
-        let all = parse(&b, "").unwrap();
-        assert_eq!(all.len(), 3);
-        assert!(all[0].device.in_use && all[0].device.current);
-        assert_eq!(all[0].device.apps, vec!["Codex"]);
-        assert_eq!(all[0].device.last_signed_in_ms, Some(1_800_000_000_500));
-        assert_eq!(all[1].device.name, "iPhone");
-        assert!(!all[1].device.in_use);
-        assert!(all[2].device.signed_out && all[2].device.id.starts_with('x'));
-        let text =
-            serde_json::to_string(&all.iter().map(|d| &d.device).collect::<Vec<_>>()).unwrap();
-        assert!(!text.contains("\"s1\"") && !text.contains("\"s2\""));
-        assert_eq!(all[0].device.id, hash("device:", "s1"));
+    fn projects_admin_devices_and_in_use_flags() {
+        let data = AccountDevicesData {
+            version: hash('a'),
+            checked_at: Some("2027-01-01T00:00:00Z".into()),
+            devices: vec![
+                AccountDeviceData {
+                    id: hash('1'),
+                    name: "MacBook".into(),
+                    platform: "macOS".into(),
+                    apps: vec!["Codex".into()],
+                    current: true,
+                    credential_session: false,
+                    trusted: true,
+                    can_sign_out: false,
+                    location: "Tokyo · JP".into(),
+                    signed_in_at: Some("2026-12-31T00:00:00Z".into()),
+                },
+                AccountDeviceData {
+                    id: hash('2'),
+                    name: "iPhone".into(),
+                    platform: "iOS".into(),
+                    apps: vec!["ChatGPT".into()],
+                    current: false,
+                    credential_session: false,
+                    trusted: false,
+                    can_sign_out: true,
+                    location: "Singapore".into(),
+                    signed_in_at: None,
+                },
+            ],
+        };
+        let view = from_admin(data, 1_800_000_000_000);
+        assert_eq!(view.version, hash('a'));
+        assert!(view.in_use_known);
+        assert_eq!(view.devices.len(), 2);
+        assert!(view.devices[0].in_use && !view.devices[0].signed_out);
+        assert_eq!(view.devices[0].location, "Tokyo · JP");
+        assert!(view.devices[0].last_signed_in_ms.is_some());
+        assert!(!view.devices[1].in_use && !view.devices[1].signed_out);
     }
 
     #[test]
-    fn token_claim_marks_cprs_session() {
-        let b = body(&json!([
-            {"session_id": "s1", "is_current_device": false},
-            {"session_id": "s2", "is_current_device": false},
-        ]));
-        let all = parse(&b, "s2").unwrap();
-        assert!(!all[0].device.in_use && all[1].device.in_use);
-    }
-
-    #[test]
-    fn refuses_answers_unlike_the_page() {
-        assert!(parse(br#"{"devices": [], "has_more": true}"#, "").is_err());
-        assert!(parse(br#"{"devices": [], "has_more": false, "cursor": null}"#, "").is_ok());
-        assert!(parse(br#"{}"#, "").is_err());
-        assert!(
-            parse(&body(&json!([{"session_id": "s1"}])), "").is_err(),
-            "is_current_device is required"
+    fn maps_admin_and_sign_out_problems() {
+        assert_eq!(
+            sign_out_problem(&DeviceSignOutProblemData {
+                code: "device_missing".into(),
+                message: "gone".into(),
+            })
+            .code,
+            "device_not_found"
         );
-        assert!(
-            parse(
-                &body(&json!([{"session_id": null, "is_current_device": false}])),
-                ""
-            )
-            .is_err()
+        assert_eq!(
+            sign_out_problem(&DeviceSignOutProblemData {
+                code: "current_protected".into(),
+                message: "protected".into(),
+            })
+            .code,
+            "device_in_use"
         );
-        assert!(
-            parse(&body(&json!([{"session_id": "s", "is_current_device": false}, {"session_id": "s", "is_current_device": false}])), "")
-                .is_err()
+        assert_eq!(
+            sign_out_problem(&DeviceSignOutProblemData {
+                code: "account_changed".into(),
+                message: "changed".into(),
+            })
+            .code,
+            "devices_changed"
         );
-        assert!(
-            parse(
-                &body(&json!([{"session_id": "a b", "is_current_device": false}])),
-                ""
-            )
-            .is_err()
+        assert_eq!(
+            sign_out_problem(&DeviceSignOutProblemData {
+                code: "cpr_voided_early".into(),
+                message: "401".into(),
+            })
+            .code,
+            "cpr_voided_early"
         );
-    }
-
-    #[test]
-    fn labels_drop_odd_text() {
-        assert_eq!(label("  Mac ", ""), "Mac");
-        assert_eq!(label("", "iPhone"), "iPhone");
-        assert_eq!(label("a\nb", ""), "");
-        assert_eq!(label(&"x".repeat(121), ""), "");
+        assert_eq!(
+            admin_error_problem(&AdminError::new(
+                Some(503),
+                "CPR 管理接口拒绝了请求（HTTP 503）：账号凭据已过期，请刷新凭据或重新授权".into()
+            ))
+            .code,
+            "token_expired"
+        );
+        assert_eq!(
+            admin_error_problem(&AdminError::new(
+                Some(503),
+                "CPR 管理接口拒绝了请求（HTTP 503）：账号凭据已失效，操作已停止，请重新授权".into()
+            ))
+            .code,
+            "oauth_unauthorized"
+        );
     }
 }

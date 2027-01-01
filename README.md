@@ -2,12 +2,13 @@
 
 [Codex Proxy RS](https://github.com/zyycn/codex-proxy-rs)（CPR）的插件：在 CPR 的“插件”导航里统一管理 OpenAI OAuth 账号，查看 **ChatGPT 官方用量**（重点看 **Work**）、**订阅与账单**、**登录设备**和**探测记录**，也可以导入或重新登录账号。
 
-插件 ID `milesians.cpr-chatgpt-account-panel`（发布者 `milesians`），要求 CPR `>=3.70.0, <4.0.0`（清单 v2、RPC v9、`management` v2；导入和重登使用 `host.http.proxy` 和 `host.proxies.list`）。SDK 和打包 CLI 都固定在 CPR 的 `v3.70.0`（`e110812fe1b6726459ce709ec11e7cb4f59c9643`）。
+插件 ID `milesians.cpr-chatgpt-account-panel`（发布者 `milesians`），要求 CPR `>=3.71.0, <4.0.0`（清单 v2、RPC v9、`management` v2；导入和重登使用 `host.http.proxy` 和 `host.proxies.list`，订阅查询使用 `accounts::GetSubscription`）。SDK 和打包 CLI 都固定在 CPR 的 `v3.71.0`（`8f13e01dc723aa819475e921c8bc2655e00089af`）。
 
 ## 怎么读
 
-- 每次查询前经 `host.auth.get` 现读这个账号的凭据，只放内存；经 `host.http.account` 走账号在 CPR 绑定的代理（没绑就直连；绑了但不可用就失败，不回退直连），带凭据版本号，凭据刚变就失败、让人重试
-- **查询用量、账单和设备只发 GET**（管理员点了登出设备时才发 POST），不跟随跳转，不刷新令牌（访问令牌过期或 30 秒内过期就不查，等 CPR 自己刷新），不改 CPR 里的账号
+- 订阅查询走 CPR 插件 SDK `accounts::GetSubscription`，登录设备查询与登出走 CPR 管理接口 `/api/admin/accounts/devices*`，均由 CPR 统一管理请求头与代理，插件不接触账号凭据明文
+- 官方用量与账单历史查询前经 `host.auth.get` 现读账号凭据（只放内存），经 `host.http.account` 走账号在 CPR 绑定的代理（没绑就直连；绑了但不可用就失败，不回退直连），带凭据版本号，凭据刚变就失败、让人重试
+- **查询用量与账单只发 GET**，不跟随跳转，不刷新令牌（访问令牌过期或 30 秒内过期就不查，等 CPR 自己刷新），不改 CPR 里的账号
 - 请求头只有 `Authorization`、`Accept`、`User-Agent`、`Originator`、`Chatgpt-Account-Id`。UA 和 Originator 实时取 CPR 的 Codex 客户端身份：宿主的 TLS 栈是 rustls，和 Codex CLI 一致，不冒充浏览器
 - 停用的账号、CPR 标记 expired/banned/invalid 的账号、缺 ChatGPT 账号 ID 的账号不查；API Key 账号不列出
 - 令牌被拒（`token_revoked` 单独说明）、Cloudflare 挑战页、限流时整次查询停下，不再发后面的请求；回答里的 `account_id` 和这个账号对不上就拒绝（`account_mismatch`）
@@ -31,19 +32,19 @@
 
 点了才查：
 
-- `/backend-api/subscriptions?account_id=`：套餐、有效状态、到期、自动续费；付款逾期时读 `became_delinquent_timestamp` 和 `grace_period_end_timestamp`（RFC 3339 或 Unix 秒/毫秒，别的格式只丢那一项）
+- 订阅查询直接调用 CPR 官方插件 SDK 服务 `accounts::GetSubscription`（对应管理 API `GET /api/admin/accounts/subscription`，不触碰账号凭据或额度快照）：读取套餐、有效状态、到期、自动续费以及付款逾期开始时间与宽限期截止时间；未明示 `is_delinquent=false` 时才保留未来宽限期，避免已恢复账号残留逾期状态
 - `/backend-api/payments/transaction-history?account_id=&limit=20`：账单分页。查第一页时一并查订阅（无发票权限的 Team 成员也能读到订阅与宽限期）
 - 查第一页或单独查订阅时把最近支付、订阅状态、到期时间、续费与宽限期（不含发票链接）记在插件私有状态 `payments` 里；老记录没有订阅状态时，点「查询全部订阅」补齐
 - 发票只给 HTTPS 的 `invoice.stripe.com/i/` 链接。插件页面在 CPR 的隔离 iframe 里（`sandbox="allow-scripts"`），不能开新标签，所以页面提供“复制发票链接”按钮让人复制
 
 ## 登录设备
 
-点了才查：`GET /backend-api/accounts/sessions` 列出 ChatGPT 设置页里这个登录的设备，`POST /backend-api/accounts/sessions/revoke` 登出。都是 ChatGPT 的内部接口，回答不像设置页的（有分页、缺 `is_current_device`、会话 ID 重复或不合法）就拒绝，不猜。
+点了才查：经 CPR 官方管理接口 `GET /api/admin/accounts/devices` 列出 ChatGPT 设置页里这个登录的设备，经 `POST /api/admin/accounts/devices/sign-out` 登出（使用 CPR 维护的 Desktop WebView 请求头，插件不读取账号访问令牌）。
 
-- 会话 ID 不出插件：页面只拿它的哈希；登出前重新列一次、按哈希找，只能登出现在列着的设备，登出后再列一次确认
-- CPR 令牌所在的会话（`is_current_device`，或令牌 claims 里的 `session_id`）不能单独登出
-- **登出其他设备**：只有唯一认出了 CPR 的会话时才能做；每登出一台前都重新核对列表，出现新设备或 CPR 的会话不在了就停
-- **登出所有设备**：连 CPR 的会话一起登出，放在最后（请求用的就是它的令牌），期间新登录的设备也登出；之后 CPR 里这个账号的令牌失效，要重新登录写回 CPR。没认出 CPR 的会话、令牌中途失效的报 `cpr_voided_early`
+- 会话 ID 留在 CPR 内部，页面和插件只拿 CPR 签发的 64 位 SHA-256 设备哈希与列表 `version`
+- CPR 令牌所在的会话（`current` 或 `credentialSession`）不能单独登出
+- **登出其他设备**：只有唯一认出了 CPR 的会话时才能做；每登出一台前都重新核对 `version` 和设备列表，出现新设备或 CPR 的会话不在了就停
+- **登出所有设备**：调用 CPR `scope: "all"`（底层一次调用官方 `POST /backend-api/accounts/logout_all`，最多可能需要 30 分钟生效），之后 CPR 里这个账号的令牌失效，需要重新登录写回 CPR
 - 单台“登出”和“登出其他设备”直接执行，只有“登出所有设备”点之前在应用内确认一次；中途停下时错误里说明已经登出了几台
 
 ## 页面
@@ -128,7 +129,7 @@ cargo test --manifest-path backend/Cargo.toml
 ## 打包与安装
 
 ```bash
-cargo install --locked --git https://github.com/zyycn/codex-proxy-rs.git --rev e110812fe1b6726459ce709ec11e7cb4f59c9643 codex-proxy-plugin-cli --root .tools
+cargo install --locked --git https://github.com/zyycn/codex-proxy-rs.git --rev 8f13e01dc723aa819475e921c8bc2655e00089af codex-proxy-plugin-cli --root .tools
 python3 -m venv .tools/zig && .tools/zig/bin/pip install ziglang==0.15.2 cargo-zigbuild==0.23.4
 export PATH="$PWD/.tools/zig/bin:$PATH"   # cargo-zigbuild 经这个环境的 python 找到 Zig
 bash scripts/package            # 默认本机平台；也可传 aarch64-unknown-linux-gnu 等

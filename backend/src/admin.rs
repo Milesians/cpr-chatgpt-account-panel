@@ -26,6 +26,8 @@ const BATCH_UPDATE_CHUNK: usize = 500;
 
 const ACCOUNTS: &str = "/api/admin/accounts";
 const ACCOUNT_DETAIL: &str = "/api/admin/accounts/detail";
+const ACCOUNT_DEVICES: &str = "/api/admin/accounts/devices";
+const ACCOUNT_DEVICES_SIGN_OUT: &str = "/api/admin/accounts/devices/sign-out";
 const GROUPS: &str = "/api/admin/account-groups/options";
 const BATCH_UPDATE: &str = "/api/admin/accounts/batch-update";
 const OAUTH_START: &str = "/api/admin/accounts/oauth/start";
@@ -184,6 +186,61 @@ pub struct OAuthStartData {
 #[serde(rename_all = "camelCase")]
 pub struct OAuthCompleteData {
     pub account_id: String,
+}
+
+/// `GET /api/admin/accounts/devices` 中的单台设备
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountDeviceData {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub apps: Vec<String>,
+    #[serde(default)]
+    pub current: bool,
+    #[serde(default)]
+    pub credential_session: bool,
+    #[serde(default)]
+    pub trusted: bool,
+    #[serde(default)]
+    pub can_sign_out: bool,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub signed_in_at: Option<String>,
+}
+
+/// `GET /api/admin/accounts/devices` 的响应数据
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountDevicesData {
+    pub version: String,
+    #[serde(default)]
+    pub devices: Vec<AccountDeviceData>,
+    #[serde(default)]
+    pub checked_at: Option<String>,
+}
+
+/// `POST /api/admin/accounts/devices/sign-out` 的问题详情
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DeviceSignOutProblemData {
+    pub code: String,
+    pub message: String,
+}
+
+/// `POST /api/admin/accounts/devices/sign-out` 的响应数据
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSignOutData {
+    #[serde(default)]
+    pub completed: usize,
+    #[serde(default)]
+    pub all_requested: bool,
+    #[serde(default)]
+    pub problem: Option<DeviceSignOutProblemData>,
 }
 
 #[derive(Deserialize)]
@@ -525,6 +582,66 @@ impl<'a> Admin<'a> {
                 "provider": "openai",
                 "flowId": flow_id,
                 "callbackUrl": callback_url,
+            })),
+        )
+        .await
+    }
+
+    /// 读取账号登录设备列表（`GET /api/admin/accounts/devices`）
+    ///
+    /// # Errors
+    /// 管理接口失败时返回状态码与原因
+    pub async fn account_devices(
+        &self,
+        account_id: &str,
+    ) -> Result<AccountDevicesData, AdminError> {
+        let query = format!("accountId={}", encode(account_id));
+        self.call_detailed("GET", ACCOUNT_DEVICES, &query, None)
+            .await
+    }
+
+    /// 登出单台登录设备（`POST /api/admin/accounts/devices/sign-out`，`scope: "one"`）
+    ///
+    /// # Errors
+    /// 管理接口失败时返回状态码与原因
+    pub async fn sign_out_device_one(
+        &self,
+        account_id: &str,
+        version: &str,
+        device_id: &str,
+    ) -> Result<DeviceSignOutData, AdminError> {
+        self.call_detailed(
+            "POST",
+            ACCOUNT_DEVICES_SIGN_OUT,
+            "",
+            Some(json!({
+                "accountId": account_id,
+                "version": version,
+                "scope": "one",
+                "deviceId": device_id,
+            })),
+        )
+        .await
+    }
+
+    /// 登出全部登录设备（`POST /api/admin/accounts/devices/sign-out`，`scope: "all"`，调用官方 `logout_all`）
+    ///
+    /// # Errors
+    /// 管理接口失败时返回状态码与原因
+    pub async fn sign_out_all_devices(
+        &self,
+        account_id: &str,
+        version: &str,
+    ) -> Result<DeviceSignOutData, AdminError> {
+        self.call_detailed(
+            "POST",
+            ACCOUNT_DEVICES_SIGN_OUT,
+            "",
+            Some(json!({
+                "accountId": account_id,
+                "version": version,
+                "scope": "all",
+                "confirmed": true,
             })),
         )
         .await

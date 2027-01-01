@@ -123,11 +123,7 @@ async fn route(app: &App, call: &TypedCall<ManagementRequest>) -> Result<Value, 
         }
         ("GET", "api/devices") => {
             let id = required(&query, "id")?;
-            let result: Result<Value, ApiError> = async {
-                let session = Session::open(host, id).await?;
-                Ok(json!({"devices": devices::devices(&session).await?}))
-            }
-            .await;
+            let result = read_devices(host, id).await;
             login::record_auth_failure(host, id, result.as_ref().err()).await;
             result
         }
@@ -146,11 +142,13 @@ async fn route(app: &App, call: &TypedCall<ManagementRequest>) -> Result<Value, 
 }
 
 /// 登出请求：`device`（一台）、`others: true`（CPR 会话以外的全部）或 `all: true`（全部，
-/// 连 CPR 的会话）三选一
+/// 连 CPR 的会话）三选一；`version` 为可选的 CPR 设备列表版本哈希
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SignOut {
     id: String,
+    #[serde(default)]
+    version: Option<String>,
     #[serde(default)]
     device: Option<String>,
     #[serde(default)]
@@ -159,12 +157,27 @@ struct SignOut {
     all: bool,
 }
 
+async fn read_devices(host: &HostClient, id: &str) -> Result<Value, ApiError> {
+    let account = host::account(host, id)
+        .await
+        .map_err(|e| chatgpt::host_problem(&e))?;
+    if let Some(p) = chatgpt::blocker(&account, now_ms()) {
+        return Err(p.into());
+    }
+    Ok(json!({"devices": devices::devices(host, id).await?}))
+}
+
 async fn sign_out(host: &HostClient, req: SignOut) -> Result<Value, ApiError> {
     let chosen = usize::from(req.device.is_some()) + usize::from(req.others) + usize::from(req.all);
     if chosen != 1 {
         return Err(ApiError::invalid("device、others、all 只能选一个"));
     }
-    let session = Session::open(host, &req.id).await?;
+    let account = host::account(host, &req.id)
+        .await
+        .map_err(|e| chatgpt::host_problem(&e))?;
+    if let Some(p) = chatgpt::blocker(&account, now_ms()) {
+        return Err(p.into());
+    }
     let partial = |done: usize, p: Problem| {
         let mut e = ApiError::from(p);
         if done > 0 {
@@ -173,19 +186,23 @@ async fn sign_out(host: &HostClient, req: SignOut) -> Result<Value, ApiError> {
         e
     };
     if let Some(device) = req.device {
-        devices::sign_out(&session, &device).await?;
+        devices::sign_out(host, &req.id, &device, req.version.as_deref()).await?;
         Ok(json!({"signed_out": 1}))
     } else if req.others {
-        let done = devices::sign_out_others(&session)
+        let done = devices::sign_out_others(host, &req.id)
             .await
             .map_err(|(n, p)| partial(n, p))?;
         Ok(json!({"signed_out": done}))
     } else {
-        let revision = session.revision();
-        match devices::sign_out_all(&session).await {
+        let revision = account.credential_revision;
+        match devices::sign_out_all(host, &req.id, req.version.as_deref()).await {
             Ok(out) => {
                 login::record_sign_out(host, &req.id, revision, "manual").await;
-                Ok(json!({"signed_out": out.signed_out, "cpr_voided": out.cpr_voided}))
+                Ok(json!({
+                    "signed_out": out.signed_out,
+                    "cpr_voided": out.cpr_voided,
+                    "all_requested": out.all_requested,
+                }))
             }
             Err((out, p)) => {
                 if out.cpr_voided || p.code == "cpr_voided_early" {
@@ -688,19 +705,27 @@ async fn read_usage(host: &HostClient, id: &str, days: u32) -> Result<Value, Api
 }
 
 async fn read_subscription(host: &HostClient, id: &str) -> Result<Value, ApiError> {
-    let session = Session::open(host, id).await?;
-    let mut sub = billing::subscription(&session).await?;
+    let account = host::account(host, id)
+        .await
+        .map_err(|e| chatgpt::host_problem(&e))?;
+    if let Some(p) = chatgpt::blocker(&account, now_ms()) {
+        return Err(p.into());
+    }
+    let mut sub = billing::subscription(host, id).await?;
     let existing = store::payment(host, id).await.ok().flatten();
     let payment = if existing
         .as_ref()
         .is_some_and(|p| p.needs_billing_sync(&sub))
     {
-        match billing::history_page(&session, "").await {
-            Ok(mut hist) => {
-                billing::clear_stale_grace_if_paid(&mut sub, &hist.transactions);
-                hist.subscription = Some(sub.clone());
-                LastPayment::of(&hist).unwrap_or_else(|| LastPayment::from_subscription(&sub))
-            }
+        match Session::open(host, id).await {
+            Ok(session) => match billing::history_page(&session, "").await {
+                Ok(mut hist) => {
+                    billing::clear_stale_grace_if_paid(&mut sub, &hist.transactions);
+                    hist.subscription = Some(sub.clone());
+                    LastPayment::of(&hist).unwrap_or_else(|| LastPayment::from_subscription(&sub))
+                }
+                Err(_) => LastPayment::with_subscription(existing, &sub),
+            },
             Err(_) => LastPayment::with_subscription(existing, &sub),
         }
     } else {

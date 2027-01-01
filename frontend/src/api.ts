@@ -198,19 +198,22 @@ export interface Device {
   trusted: boolean
   signed_out: boolean
   last_signed_in_ms?: number
+  location?: string
   city: string
   region: string
   country: string
 }
 
 export interface Devices {
+  /** CPR 设备列表版本号（64 位哈希），用于登出时校验凭据未变化 */
+  version?: string
   devices: Device[]
   /** 恰好一台是 CPR 的会话：只有这时才能一起登出其他设备 */
   in_use_known: boolean
   checked_at_ms: number
 }
 
-export type SignOutTarget = { device: string } | { others: true } | { all: true }
+export type SignOutTarget = ({ device: string } | { others: true } | { all: true }) & { version?: string }
 
 export class ApiError extends Error {
   readonly status: number
@@ -304,6 +307,6 @@ export const api = {
   usage: (id: string, days: number) => call<{ usage: CodexUsage, summary: UsageSummary }>('GET', 'api/usage', { id, days: String(days) }),
   subscription: (id: string) => call<{ subscription: Subscription, payment?: LastPayment }>('GET', 'api/subscription', { id }),
   devices: (id: string) => call<{ devices: Devices }>('GET', 'api/devices', { id }),
-  signOut: (id: string, target: SignOutTarget) => call<{ signed_out: number, cpr_voided?: boolean }>('POST', 'api/devices/sign-out', undefined, { id, ...target }),
+  signOut: (id: string, target: SignOutTarget) => call<{ signed_out: number, cpr_voided?: boolean, all_requested?: boolean }>('POST', 'api/devices/sign-out', undefined, { id, ...target }),
   billing: (id: string, cursor = '') => call<{ history: History, payment: LastPayment | null }>('GET', 'api/billing', cursor ? { id, cursor } : { id }),
 }

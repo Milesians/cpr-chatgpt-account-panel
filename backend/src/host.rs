@@ -10,6 +10,10 @@ use gateway_plugin_sdk::{
             ProxyListResult, ProxySummary, StateDeleteRequest, StateDeleteResult, StateGetRequest,
             StateGetResult, StatePutRequest, StatePutResult, StateRecord,
         },
+        services::{
+            ServiceError,
+            accounts::{GetSubscription, ProviderSubscription},
+        },
     },
     client::{HostClient, SessionError},
 };
@@ -249,6 +253,19 @@ pub async fn client_profile(
     ))
     .await
     .map_err(|_| PluginFault::new(ErrorCode::Upstream, "读取 CPR 的客户端身份失败"))
+}
+
+/// 经 CPR 官方插件 SDK 服务（`accounts.subscription`）查询账号订阅与付款逾期状态，
+/// 不读取账号凭据、不触碰额度快照；返回 `Ok(None)` 表示上游查询失败、无可用订阅对象或查询期间账号身份/凭据版本变化
+///
+/// # Errors
+/// 宿主公开服务拒绝或不可用时返回 `ServiceError`
+pub async fn subscription(
+    host: &HostClient,
+    account_id: &str,
+) -> Result<Option<ProviderSubscription>, ServiceError> {
+    host.service::<GetSubscription>((account_id.to_owned(), None))
+        .await
 }
 
 /// 写一条宿主日志；字段由宿主脱敏，不能放凭据。日志失败不影响业务

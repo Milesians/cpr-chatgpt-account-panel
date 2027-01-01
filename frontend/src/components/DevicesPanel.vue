@@ -48,6 +48,9 @@ const active = computed(() => devices.value?.devices.filter(d => !d.signed_out) 
 const others = computed(() => active.value.filter(d => !d.in_use))
 
 function where(d: Device): string {
+  const loc = d.location?.trim()
+  if (loc)
+    return loc
   return [d.city, d.region, d.country].filter(Boolean).join(', ')
 }
 
@@ -64,9 +67,7 @@ const signOutOthersTitle = computed(() => {
 const signOutAllTitle = computed(() => {
   if (working.value)
     return '正在执行登出操作，请稍候'
-  if (!active.value.length)
-    return '当前没有在线设备可登出'
-  return '登出全部在线设备（含 CPR 正在使用的登录）'
+  return '向 ChatGPT 请求登出全部设备（含 CPR 正在使用的登录）'
 })
 
 // 单台登出与登出其他设备直接执行；只有「登出所有设备」保留一次应用内确认
@@ -107,10 +108,12 @@ async function executeSignOut(target: SignOutTarget) {
   cprVoided.value = false
   try {
     const r = await api.signOut(props.accountId, target)
-    cprVoided.value = Boolean(r.cpr_voided)
-    notice.value = r.cpr_voided
-      ? `已登出 ${r.signed_out} 台设备，CPR 的令牌已失效，需要重新登录写回 CPR`
-      : `已登出 ${r.signed_out} 台设备`
+    cprVoided.value = Boolean(r.cpr_voided || r.all_requested)
+    notice.value = r.all_requested
+      ? '已向 ChatGPT 请求登出所有设备（最多可能需要 30 分钟生效），CPR 令牌失效后需要重新登录写回 CPR'
+      : r.cpr_voided
+        ? `已登出 ${r.signed_out} 台设备，CPR 的令牌已失效，需要重新登录写回 CPR`
+        : `已登出 ${r.signed_out} 台设备`
   }
   catch (e) {
     error.value = (e as Error).message
@@ -129,7 +132,8 @@ async function executeSignOut(target: SignOutTarget) {
 }
 
 function signOutDevice(d: Device) {
-  executeSignOut({ device: d.id })
+  const version = devices.value?.version
+  executeSignOut(version ? { device: d.id, version } : { device: d.id })
 }
 
 function signOutOthers() {
@@ -141,7 +145,8 @@ function askAll() {
 }
 
 function confirmAll() {
-  executeSignOut({ all: true })
+  const version = devices.value?.version
+  executeSignOut(version ? { all: true, version } : { all: true })
 }
 
 function scrollToLogin() {
@@ -208,7 +213,7 @@ function onReloginFailed(payload: { message: string }) {
           <ZButton
             size="small"
             type="danger"
-            :disabled="!active.length || working"
+            :disabled="working"
             :title="signOutAllTitle"
             @click="askAll"
           >
