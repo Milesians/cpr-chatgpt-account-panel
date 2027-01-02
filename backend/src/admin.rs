@@ -26,6 +26,7 @@ const BATCH_UPDATE_CHUNK: usize = 500;
 
 const ACCOUNTS: &str = "/api/admin/accounts";
 const ACCOUNT_DETAIL: &str = "/api/admin/accounts/detail";
+const ACCOUNT_REFRESH: &str = "/api/admin/accounts/refresh";
 const ACCOUNT_DEVICES: &str = "/api/admin/accounts/devices";
 const ACCOUNT_DEVICES_SIGN_OUT: &str = "/api/admin/accounts/devices/sign-out";
 const GROUPS: &str = "/api/admin/account-groups/options";
@@ -418,6 +419,22 @@ impl<'a> Admin<'a> {
         let query = format!("accountId={}", encode(account_id));
         let detail: AccountDetail = self.call("GET", ACCOUNT_DETAIL, &query, None).await?;
         Ok(detail.account.proxy_id())
+    }
+
+    /// 经 CPR 官方接口使用现有刷新令牌刷新 OAuth 凭据（`POST /api/admin/accounts/refresh`），不刷新额度
+    ///
+    /// # Errors
+    /// 管理接口拒绝、刷新令牌失效或宿主不可用时返回状态码与原因
+    pub async fn refresh_account(&self, account_id: &str) -> Result<(), AdminError> {
+        let _: Value = self
+            .call_detailed(
+                "POST",
+                ACCOUNT_REFRESH,
+                "",
+                Some(json!({ "accountId": account_id })),
+            )
+            .await?;
+        Ok(())
     }
 
     /// 批量读取 OpenAI 账号的代理绑定与分组元数据（`GET /api/admin/accounts?provider=openai`）

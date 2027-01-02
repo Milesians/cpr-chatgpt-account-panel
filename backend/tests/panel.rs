@@ -1003,3 +1003,140 @@ async fn batch_update_accounts_updates_proxies_status_and_incremental_groups() {
         assert_eq!(body["error"]["code"], expected_code, "{req}: {body}");
     }
 }
+
+#[tokio::test]
+async fn reconcile_preloads_turnstate_once_and_sweeps_removed_accounts_after_retention() {
+    let mut host = FakeHost::new(&["acct_keep", "acct_gone"]);
+    let now = cpr_chatgpt_account_panel::clock::now_ms();
+    // 给两个账号准备完整私有状态：usage、payments、login、history(turnstate+modeltrace)、runs、schedules
+    for id in ["acct_keep", "acct_gone"] {
+        host.state.insert(
+            ("usage".into(), id.into()),
+            (json!({"checked_at_ms": now, "days": 7, "surfaces": [], "windows": [], "problems": []}), 1),
+        );
+        host.state.insert(
+            ("payments".into(), id.into()),
+            (json!({"status": "paid", "checked_at_ms": now}), 1),
+        );
+        host.state.insert(
+            ("login".into(), id.into()),
+            (
+                json!({"email": format!("{id}@example.com"), "autoLoginEnabled": false}),
+                1,
+            ),
+        );
+        let run_id = format!("run-{id}");
+        host.state.insert(
+            ("runs".into(), run_id.clone()),
+            (json!({"id": run_id, "account_id": id, "method": "turnstate", "model": "gpt-6-luna", "trigger": "manual", "started_ms": now - 10_000, "finished_ms": now - 9_000, "status": "done"}), 1),
+        );
+        host.state.insert(
+            ("history".into(), format!("{id}/turnstate")),
+            (
+                json!({
+                    "runs": [{
+                        "id": run_id,
+                        "model": "gpt-6-luna",
+                        "trigger": "manual",
+                        "started_ms": now - 10_000,
+                        "finished_ms": now - 9_000,
+                        "status": "done",
+                        "level": "ok",
+                        "detail": true
+                    }]
+                }),
+                1,
+            ),
+        );
+        host.state.insert(
+            ("history".into(), format!("{id}/modeltrace")),
+            (json!({"runs": []}), 1),
+        );
+    }
+    host.state.insert(
+        ("settings".into(), "schedules".into()),
+        (
+            json!({
+                "accounts": {
+                    "acct_keep": { "turnstate": { "enabled": false, "model": "gpt-6-luna", "interval_minutes": 60 } },
+                    "acct_gone": { "turnstate": { "enabled": false, "model": "gpt-6-luna", "interval_minutes": 60 } }
+                }
+            }),
+            1,
+        ),
+    );
+
+    let mut peer = Peer::start(json!({
+        "probeMaintenanceEnabled": true,
+        "fingerprintSyncHours": 0,
+    }))
+    .await;
+
+    // 1. 首轮维护记录存活账号并初始化 recover 时间戳
+    peer.reconcile(&mut host).await;
+
+    // 2. 稳态维护轮：每个账号的 history/<id>/turnstate 最多只读 1 次（预读共享），绝不重复读 4~5 遍
+    host.state_gets.clear();
+    peer.reconcile(&mut host).await;
+    for id in ["acct_keep", "acct_gone"] {
+        let reads = host
+            .state_gets
+            .iter()
+            .filter(|(ns, k)| ns == "history" && k == &format!("{id}/turnstate"))
+            .count();
+        assert_eq!(
+            reads, 1,
+            "steady reconcile must read turnstate history at most once per account: {:?}",
+            host.state_gets
+        );
+    }
+
+    // 3. 从 CPR 删除 acct_gone，并将 known_accounts 的 missing_since 设为 6 天前（未满 7 天）→ 不得误删
+    host.accounts.retain(|a| a["account_id"] != "acct_gone");
+    let six_days = 6 * 24 * 60 * 60 * 1000_i64;
+    let eight_days = 8 * 24 * 60 * 60 * 1000_i64;
+    host.state.insert(
+        ("settings".into(), "known_accounts".into()),
+        (
+            json!({
+                "last_sweep_ms": now - 2 * 24 * 60 * 60 * 1000_i64,
+                "seen": ["acct_keep", "acct_gone"],
+                "missing_since": { "acct_gone": now - six_days }
+            }),
+            10,
+        ),
+    );
+    peer.reconcile(&mut host).await;
+    assert!(host.get("usage", "acct_gone").is_some());
+    assert!(host.get("payments", "acct_gone").is_some());
+    assert!(host.get("login", "acct_gone").is_some());
+
+    // 4. 推进至连续消失满 8 天且超过 24h 巡检间隔 → 自动清理 acct_gone 的全部孤儿状态，保留 acct_keep
+    host.state.insert(
+        ("settings".into(), "known_accounts".into()),
+        (
+            json!({
+                "last_sweep_ms": now - 2 * 24 * 60 * 60 * 1000_i64,
+                "seen": ["acct_keep", "acct_gone"],
+                "missing_since": { "acct_gone": now - eight_days }
+            }),
+            11,
+        ),
+    );
+    peer.reconcile(&mut host).await;
+    assert!(host.get("usage", "acct_gone").is_none());
+    assert!(host.get("payments", "acct_gone").is_none());
+    assert!(host.get("login", "acct_gone").is_none());
+    assert!(host.get("history", "acct_gone/turnstate").is_none());
+    assert!(host.get("history", "acct_gone/modeltrace").is_none());
+    assert!(host.get("runs", "run-acct_gone").is_none());
+    let schedules = host.get("settings", "schedules").unwrap();
+    assert!(schedules["accounts"].get("acct_gone").is_none());
+    assert!(schedules["accounts"].get("acct_keep").is_some());
+    // 存活账号状态完好无损
+    assert!(host.get("usage", "acct_keep").is_some());
+    assert!(host.get("payments", "acct_keep").is_some());
+    assert!(host.get("login", "acct_keep").is_some());
+    assert!(host.get("history", "acct_keep/turnstate").is_some());
+    assert!(host.get("runs", "run-acct_keep").is_some());
+}

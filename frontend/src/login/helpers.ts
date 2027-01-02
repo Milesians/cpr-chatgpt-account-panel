@@ -89,6 +89,7 @@ export interface QueuedImportTask {
 
 const ERROR_LABELS: Record<string, string> = {
   admin_error: 'CPR 管理接口调用失败',
+  login_in_progress: '登录进行中',
   proxy_missing: '没选出口',
   proxy_unavailable: '代理不可用',
   invalid_group: '分组参数无效',

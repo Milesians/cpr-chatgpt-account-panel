@@ -116,7 +116,7 @@ async fn route(app: &Probe, call: &TypedCall<ManagementRequest>) -> Result<Value
         return Err(ApiError::invalid("请求正文太大"));
     }
     let host = &call.host;
-    let query = parse_query(&call.request.query);
+    let query = crate::api::parse_query(&call.request.query);
     match (call.request.method.as_str(), call.request.path.as_str()) {
         ("GET", "api/probe/status") => account_status(app, host).await,
         ("GET", "api/probe/overview") => {
@@ -314,48 +314,6 @@ async fn save_degraded_signout(
     degraded_signout_view(host).await
 }
 
-fn parse_query(query: &str) -> HashMap<String, String> {
-    query
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .map(|(k, v)| (k.to_owned(), percent_decode(v)))
-        .collect()
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                match std::str::from_utf8(&bytes[i + 1..i + 3])
-                    .ok()
-                    .and_then(|h| u8::from_str_radix(h, 16).ok())
-                {
-                    Some(b) => {
-                        out.push(b);
-                        i += 3;
-                    }
-                    None => {
-                        out.push(b'%');
-                        i += 1;
-                    }
-                }
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn required<'a>(query: &'a HashMap<String, String>, name: &str) -> Result<&'a str, ApiError> {
     query
         .get(name)
@@ -481,42 +439,49 @@ async fn account_status(app: &Probe, host: &HostClient) -> Result<Value, ApiErro
 /// 时间条只列出有探测的格子和各结果的次数（格子位置由 `range` 算），记录在打开格子时用
 /// `api/runs` 再取；这样账号再多、范围再长，正文也远在宿主管理响应 1 MiB 的上限以内
 async fn overview(app: &Probe, host: &HostClient, range: Range) -> Result<Value, ApiError> {
-    let accounts = host::openai_accounts(host).await?;
-    let (schedules, _) = store::schedules(host).await?;
+    const OVERVIEW_CONCURRENCY: usize = 16;
+    let (accounts, (schedules, _)) =
+        futures::try_join!(host::openai_accounts(host), store::schedules(host))?;
     let now = now_ms();
-    let mut views = Vec::with_capacity(accounts.len());
-    for a in &accounts {
-        let schedule = schedules
-            .accounts
-            .get(&a.account_id)
-            .cloned()
-            .unwrap_or_default();
-        let (turnstate, modeltrace) = if supported(a) {
-            (
-                store::history_view(host, &a.account_id, Method::Turnstate).await?,
-                store::history_view(host, &a.account_id, Method::Modeltrace).await?,
-            )
-        } else {
-            Default::default()
-        };
-        let t = &turnstate;
-        let rate_since =
-            |from: i64| Rate::from(series::between(from, i64::MAX, &t.runs, &t.buckets));
-        let mut view = serde_json::to_value(AccountView::new(app, a)).unwrap_or(Value::Null);
-        view["health"] = json!(turnstate.health);
-        view["blocked"] = json!(turnstate.blocked);
-        view["schedule"] = json!(schedule);
-        view["last_attempt"] = json!(app.scheduler.last(&a.account_id, Method::Turnstate));
-        view["latest"] = json!({
-            "turnstate": latest(&turnstate.runs),
-            "modeltrace": latest(&modeltrace.runs),
-        });
-        view["strip"] = json!(series::strip(&range, &t.runs, &t.buckets));
-        view["rate"] = json!(rate_since(range.start_ms));
-        view["rate_24h"] = json!(rate_since(now - 24 * HOUR_MS));
-        view["rate_7d"] = json!(rate_since(now - 7 * 24 * HOUR_MS));
-        views.push(view);
-    }
+    let views: Vec<Value> = stream::iter(accounts)
+        .map(|a| {
+            let schedule = schedules
+                .accounts
+                .get(&a.account_id)
+                .cloned()
+                .unwrap_or_default();
+            async move {
+                let (turnstate, modeltrace) = if supported(&a) {
+                    futures::try_join!(
+                        store::history_view(host, &a.account_id, Method::Turnstate),
+                        store::history_view(host, &a.account_id, Method::Modeltrace),
+                    )?
+                } else {
+                    Default::default()
+                };
+                let t = &turnstate;
+                let rate_since =
+                    |from: i64| Rate::from(series::between(from, i64::MAX, &t.runs, &t.buckets));
+                let mut view =
+                    serde_json::to_value(AccountView::new(app, &a)).unwrap_or(Value::Null);
+                view["health"] = json!(turnstate.health);
+                view["blocked"] = json!(turnstate.blocked);
+                view["schedule"] = json!(schedule);
+                view["last_attempt"] = json!(app.scheduler.last(&a.account_id, Method::Turnstate));
+                view["latest"] = json!({
+                    "turnstate": latest(&turnstate.runs),
+                    "modeltrace": latest(&modeltrace.runs),
+                });
+                view["strip"] = json!(series::strip(&range, &t.runs, &t.buckets));
+                view["rate"] = json!(rate_since(range.start_ms));
+                view["rate_24h"] = json!(rate_since(now - 24 * HOUR_MS));
+                view["rate_7d"] = json!(rate_since(now - 7 * 24 * HOUR_MS));
+                Ok::<_, PluginFault>(view)
+            }
+        })
+        .buffered(OVERVIEW_CONCURRENCY)
+        .try_collect()
+        .await?;
     Ok(json!({
         "now_ms": now,
         "range": range,

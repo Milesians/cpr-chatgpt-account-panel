@@ -1,3 +1,16 @@
+## v0.3.18
+
+- 首屏与列表查询并发提速：为 `GET api/probe/overview`、`GET api/login/status` 以及自动分组的预览/同步快照读取引入 16 并发扇出与账号内 `turnstate`/`modeltrace` 并行读取，显著降低多账号场景下的页面加载延迟。
+- 后台维护 `reconcile` 读放大治理与孤儿状态清理：
+  - 每轮维护改为并发预读一次 `TurnstateMeta` 轻投影供受阻跟踪、降智自动登出、自动重登、TG 通知派发、自动分组与超时恢复共享，避免单轮对同一账号历史重复反序列化 4–5 遍；稳态下无通知/无待登出账号跳过冗余读取。
+  - 新增已删除账号孤儿状态延迟回收（每 24 小时巡检，账号连续消失满 7 天后自动清理 `usage`、`payments`、`login`、`history`、`runs` 与 `schedules` 残留，防止触达命名空间记录上限）。
+- 自动重登可靠性与风控优化：
+  - 新增进程内同账号登录原子互斥锁，防止手动重登与后台自动重登（或并发点击）同时操作同一账号，并发冲突返回 `409 login_in_progress` 且后台自动重登自动跳过。
+  - 令牌过期（`token_expired`）且存在 `refresh_token` 触发自动恢复时，优先调用 CPR 官方 `POST /api/admin/accounts/refresh` 续期，成功即免密码登录恢复，失败再无缝降级走完整密码+2FA 重登。
+- 前端与架构优化：
+  - 账号列表引入行元数据预计算，将筛选项计数由 9 次遍历合并为单趟统计；登录设备面板修复登出失败时刷新覆盖错误提示的问题，并在遇到 `devices_changed`/`device_not_found` 时自动静默刷新列表与 `version`。
+  - 合并清理 `probe/host.rs`、`probe/management.rs` 与 `probe/telegram.rs` 的重复宿主回调、查询参数与日期换算实现。
+
 ## v0.3.17
 
 - 升级 `gateway-plugin-sdk` 与打包工具 `codex-proxy-plugin-cli` 至 CPR `v3.71.0`（`8f13e01dc723aa819475e921c8bc2655e00089af`），将 `plugin.json` 的 `engines.codex-proxy-rs` 更新为 `>=3.71.0, <4.0.0`。

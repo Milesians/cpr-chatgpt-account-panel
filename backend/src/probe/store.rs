@@ -11,7 +11,8 @@
 //! 私有状态只有按键读写，没有列表；摘要里记着哪些详情还在，清理时据此删除。
 //! 凭据和票都不进状态。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use gateway_plugin_sdk::{ErrorCode, PluginFault, client::HostClient};
 use serde::{Deserialize, Serialize};
@@ -33,11 +34,16 @@ const GROUPS: &str = "groups";
 const GROUPS_STATE: &str = "groups_state";
 const DEGRADED_SIGNOUT: &str = "degraded_signout";
 const DEGRADED_SIGNOUT_STATE: &str = "degraded_signout_state";
+const KNOWN_ACCOUNTS: &str = "known_accounts";
 const HISTORY: &str = "history";
 const RUNS: &str = "runs";
 
 /// 摘要保留的时间
 pub const HISTORY_DAYS: i64 = 30;
+/// 账号从 CPR 删除后保留私有状态的宽限期（天），避免瞬时波动误删
+pub const ORPHAN_RETENTION_MS: i64 = 7 * DAY_MS;
+const SWEEP_INTERVAL_MS: i64 = DAY_MS;
+const MAX_PURGE_PER_SWEEP: usize = 20;
 /// 每个账号每种方法保留详情的条数
 pub const DETAIL_KEEP: usize = 50;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -225,6 +231,30 @@ pub struct GroupSnapshot {
     pub grouped_level: Option<Level>,
     pub grouped_plan: Option<String>,
     pub grouped_previous: Option<PreviousGroupSnapshot>,
+}
+
+/// 一轮 `reconcile` 并发预读的测票状态轻量投影，供受阻跟踪、降智自动登出、
+/// 自动重登、TG 通知派发、自动分组与超时清理共享，避免同一轮反复读整份历史
+#[derive(Debug, Clone)]
+pub struct TurnstateMeta {
+    pub group: GroupSnapshot,
+    pub blocked: Option<Blocked>,
+    pub has_pending_degraded_signout: bool,
+    pub has_notifications: bool,
+    pub latest_failed_summary: Option<Summary>,
+    pub last_started_ms: Option<i64>,
+    pub stale_running_ids: Vec<String>,
+}
+
+/// 已追踪账号清单，用于延迟清理从 CPR 删除的孤儿私有状态记录
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownAccounts {
+    #[serde(default)]
+    pub last_sweep_ms: i64,
+    #[serde(default)]
+    pub seen: BTreeSet<String>,
+    #[serde(default)]
+    pub missing_since: BTreeMap<String, i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1026,6 +1056,45 @@ pub(crate) async fn enqueue_auto_sign_out_notice(
     ))
 }
 
+/// 一次读取账号测票历史并提取本轮维护所需的全部轻量投影
+///
+/// # Errors
+/// 回调失败时返回错误
+pub async fn turnstate_meta(
+    host: &HostClient,
+    account_id: &str,
+    stale_before_ms: i64,
+) -> Result<TurnstateMeta, PluginFault> {
+    let (history, _) = history_record(host, account_id, Method::Turnstate).await?;
+    let level = history.health_view().health.level;
+    let latest_failed_summary = history
+        .runs
+        .last()
+        .filter(|s| s.status == Status::Failed && s.detail)
+        .cloned();
+    let last_started_ms = history.runs.last().map(|s| s.started_ms);
+    let stale_running_ids = history
+        .runs
+        .iter()
+        .filter(|s| s.status == Status::Running && s.started_ms < stale_before_ms)
+        .map(|s| s.id.clone())
+        .collect();
+    Ok(TurnstateMeta {
+        group: GroupSnapshot {
+            level,
+            grouped_level: history.grouped_level,
+            grouped_plan: history.grouped_plan,
+            grouped_previous: history.grouped_previous,
+        },
+        blocked: history.blocked,
+        has_pending_degraded_signout: history.pending_degraded_signout.is_some(),
+        has_notifications: !history.notifications.is_empty(),
+        latest_failed_summary,
+        last_started_ms,
+        stale_running_ids,
+    })
+}
+
 /// 账号测票的当前判定，以及自动分组上次按哪个（判定, 账号类型）调整过和隔离前原分组快照
 ///
 /// # Errors
@@ -1041,6 +1110,137 @@ pub async fn group_snapshot(
         grouped_plan: history.grouped_plan,
         grouped_previous: history.grouped_previous,
     })
+}
+
+async fn known_accounts(host: &HostClient) -> Result<(KnownAccounts, Option<u64>), PluginFault> {
+    Ok(
+        match host::state_get(host, SETTINGS, KNOWN_ACCOUNTS).await? {
+            Some(record) => (
+                serde_json::from_value(record.value).unwrap_or_default(),
+                Some(record.version),
+            ),
+            None => (KnownAccounts::default(), None),
+        },
+    )
+}
+
+async fn delete_state_key(
+    host: &HostClient,
+    namespace: &str,
+    key: &str,
+) -> Result<(), PluginFault> {
+    if let Some(record) = host::state_get(host, namespace, key).await? {
+        match host::state_delete(host, namespace, key, record.version).await {
+            Ok(()) => {}
+            Err(e) if e.code == ErrorCode::Conflict => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+async fn remove_schedules(host: &HostClient, ids: &[String]) -> Result<(), PluginFault> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let remove: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+    for _ in 0..5 {
+        let (mut all, version) = schedules(host).await?;
+        let before = all.accounts.len();
+        all.accounts.retain(|id, _| !remove.contains(id.as_str()));
+        if all.accounts.len() == before {
+            return Ok(());
+        }
+        match host::state_put(host, SETTINGS, SCHEDULES, encode(&all)?, version).await {
+            Ok(_) => return Ok(()),
+            Err(e) if e.code == ErrorCode::Conflict => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+async fn purge_account_state(host: &HostClient, account_id: &str) -> Result<(), PluginFault> {
+    delete_state_key(host, crate::store::USAGE, account_id).await?;
+    delete_state_key(host, crate::store::PAYMENTS, account_id).await?;
+    delete_state_key(host, crate::login::STATE_NAMESPACE, account_id).await?;
+    for method in Method::ALL {
+        let key = history_key(account_id, method);
+        if let Some(record) = host::state_get(host, HISTORY, &key).await? {
+            let hist: History = serde_json::from_value(record.value).unwrap_or_default();
+            let run_ids: Vec<String> = hist
+                .runs
+                .into_iter()
+                .filter(|s| s.detail)
+                .map(|s| s.id)
+                .collect();
+            delete_runs(host, run_ids).await?;
+            match host::state_delete(host, HISTORY, &key, record.version).await {
+                Ok(()) => {}
+                Err(e) if e.code == ErrorCode::Conflict => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 定期（每 24 小时）追踪并清理已从 CPR 删除超过 7 天的孤儿账号私有状态，防止触达命名空间记录上限
+///
+/// # Errors
+/// 宿主状态读写失败时返回错误
+pub async fn sweep_removed_accounts(
+    host: &HostClient,
+    live_account_ids: &BTreeSet<String>,
+    now: i64,
+) -> Result<usize, PluginFault> {
+    let (mut known, version) = known_accounts(host).await?;
+    if known.last_sweep_ms > 0 && now.saturating_sub(known.last_sweep_ms) < SWEEP_INTERVAL_MS {
+        return Ok(0);
+    }
+    // 防御：CPR 短暂返回空列表时绝不标记或清理历史账号
+    if live_account_ids.is_empty() && !known.seen.is_empty() {
+        return Ok(0);
+    }
+    if let Ok((sched, _)) = schedules(host).await {
+        for id in sched.accounts.keys() {
+            known.seen.insert(id.clone());
+        }
+    }
+    for id in live_account_ids {
+        known.seen.insert(id.clone());
+        known.missing_since.remove(id);
+    }
+    for id in &known.seen {
+        if !live_account_ids.contains(id) {
+            known.missing_since.entry(id.clone()).or_insert(now);
+        }
+    }
+    let due: Vec<String> = known
+        .missing_since
+        .iter()
+        .filter(|(_, since)| now.saturating_sub(**since) >= ORPHAN_RETENTION_MS)
+        .take(MAX_PURGE_PER_SWEEP)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut purged = Vec::new();
+    for id in due {
+        if host
+            .remaining_budget()
+            .is_some_and(|b| b < Duration::from_secs(12))
+        {
+            break;
+        }
+        if purge_account_state(host, &id).await.is_ok() {
+            known.seen.remove(&id);
+            known.missing_since.remove(&id);
+            purged.push(id);
+        }
+    }
+    let _ = remove_schedules(host, &purged).await;
+    known.last_sweep_ms = now;
+    let _ = host::state_put(host, SETTINGS, KNOWN_ACCOUNTS, encode(&known)?, version).await;
+    Ok(purged.len())
 }
 
 /// 记下自动分组已按 `(level, plan)` 调整过（或以它为起点），并更新隔离前原分组快照

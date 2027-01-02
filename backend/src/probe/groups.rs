@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
+use futures::{StreamExt, TryStreamExt, stream};
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::{
@@ -670,6 +671,21 @@ impl Groups {
         host: &HostClient,
         accounts: &[AuthRuntimeAccount],
     ) -> Result<(), PluginFault> {
+        self.sync_with_snapshots(runner, host, accounts, &HashMap::new())
+            .await
+    }
+
+    /// 每轮维护调用（支持传入本轮已预读的分组快照，避免重复读整份 `history`）
+    ///
+    /// # Errors
+    /// 读设置或历史失败时返回错误；分组操作失败记在状态里
+    pub async fn sync_with_snapshots(
+        &self,
+        runner: &Runner,
+        host: &HostClient,
+        accounts: &[AuthRuntimeAccount],
+        preloaded: &HashMap<String, store::GroupSnapshot>,
+    ) -> Result<(), PluginFault> {
         let _guard = self.sync.lock().await;
         let (config, _) = store::group_config(host).await?;
         let finished = runner.take_turnstate_finished();
@@ -704,7 +720,10 @@ impl Groups {
         let mut transitions = Vec::new();
         for a in candidates {
             let plan = plan_of(a);
-            let snap = store::group_snapshot(host, &a.account_id).await?;
+            let snap = match preloaded.get(&a.account_id) {
+                Some(snap) => snap.clone(),
+                None => store::group_snapshot(host, &a.account_id).await?,
+            };
             match snap.grouped_level {
                 // 起点：不调整
                 None => {
@@ -1213,6 +1232,21 @@ impl Groups {
 
         let supported_accounts: Vec<&AuthRuntimeAccount> =
             accounts.iter().filter(|a| supported(a)).collect();
+        let snapshot_ids: Vec<String> = supported_accounts
+            .iter()
+            .filter_map(|a| {
+                meta.contains_key(&a.account_id)
+                    .then_some(a.account_id.clone())
+            })
+            .collect();
+        let snapshots: HashMap<String, store::GroupSnapshot> = stream::iter(snapshot_ids)
+            .map(|id| async move {
+                let snap = store::group_snapshot(host, &id).await?;
+                Ok::<_, PluginFault>((id, snap))
+            })
+            .buffer_unordered(16)
+            .try_collect()
+            .await?;
         let mut items = Vec::new();
         let mut add_count = 0_usize;
         let mut remove_count = 0_usize;
@@ -1226,7 +1260,10 @@ impl Groups {
                 ));
                 continue;
             };
-            let snap = store::group_snapshot(host, &a.account_id).await?;
+            let snap = match snapshots.get(&a.account_id) {
+                Some(snap) => snap.clone(),
+                None => store::group_snapshot(host, &a.account_id).await?,
+            };
             let level = snap.level;
             let plan = plan_of(a);
             let mode = decide_mode(&config.rules, level, &plan, snap.grouped_previous.as_ref());
@@ -1379,10 +1416,25 @@ impl Groups {
 
         let supported_accounts: Vec<&AuthRuntimeAccount> =
             accounts.iter().filter(|a| supported(a)).collect();
+        let snapshot_ids: Vec<String> = supported_accounts
+            .iter()
+            .map(|a| a.account_id.clone())
+            .collect();
+        let snapshots: HashMap<String, store::GroupSnapshot> = stream::iter(snapshot_ids)
+            .map(|id| async move {
+                let snap = store::group_snapshot(host, &id).await?;
+                Ok::<_, PluginFault>((id, snap))
+            })
+            .buffer_unordered(16)
+            .try_collect()
+            .await?;
         let mut plans = Vec::with_capacity(supported_accounts.len());
         let mut current_plans = HashMap::with_capacity(supported_accounts.len());
         for a in &supported_accounts {
-            let snap = store::group_snapshot(host, &a.account_id).await?;
+            let snap = match snapshots.get(&a.account_id) {
+                Some(snap) => snap.clone(),
+                None => store::group_snapshot(host, &a.account_id).await?,
+            };
             let level = snap.level;
             let plan = plan_of(a);
             let from = snap.grouped_level.map(|fl| {

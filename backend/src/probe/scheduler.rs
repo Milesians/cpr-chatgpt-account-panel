@@ -9,10 +9,10 @@
 //! 令牌过期等），和开没开自动测票、真实探测无关：持续 [`BLOCK_CONFIRM_MS`] 才确认并发 TG 通知，
 //! 解除时（确认过的）再通知一次。受阻不是判定，不改当前判定。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 
-use futures::future::join_all;
+use futures::{StreamExt, future::join_all, stream};
 use gateway_plugin_sdk::{
     PluginFault,
     call::host::{AuthRuntimeAccount, LogLevel},
@@ -27,10 +27,11 @@ use crate::probe::host;
 use crate::probe::runner::{
     Blocker, MAX_CONCURRENT, Runner, STALE_MS, account_blockers, supported,
 };
-use crate::probe::store::{self, Method, Status};
+use crate::probe::store::{self, Method, Status, TurnstateMeta};
 
 const BLOCKED_RETRY_MS: i64 = 10 * 60 * 1000;
 const RECOVER_EVERY_MS: i64 = 10 * 60 * 1000;
+const PRELOAD_CONCURRENCY: usize = 16;
 
 /// 一个账号一种方法上次自动探测的情况，给页面看
 #[derive(Debug, Clone, Default, Serialize)]
@@ -94,14 +95,45 @@ impl Scheduler {
             .sync_if_due(host, runner.config.fingerprint_sync_hours)
             .await;
         let accounts = host::openai_accounts(host).await?;
+        let now = now_ms();
+        // 每轮维护只并发预读一次所有可探测账号的 turnstate 历史投影，供后续各阶段复用，避免 4~5 倍重复反序列化
+        let metas = self.preload_turnstate_metas(host, &accounts, now).await;
+        let mut notified_ids: HashSet<String> = metas
+            .iter()
+            .filter(|(_, m)| m.has_notifications)
+            .map(|(id, _)| id.clone())
+            .collect();
         // 先记受阻，确认的通知这一轮就能发出去
-        self.track_blocked(runner, host, &accounts).await;
+        notified_ids.extend(self.track_blocked(runner, host, &accounts, &metas).await);
         // 兜底消费未执行的降智自动登出；放在自动重登之前，避免对刚登出的账号误触发自动重登
-        crate::probe::degraded_signout::reconcile_pending(host, &runner.config, &accounts).await;
-        crate::login::run_auto_relogins(login, host, &accounts, runner.config.telegram_enabled)
-            .await;
+        let signed_out_ids = crate::probe::degraded_signout::reconcile_pending(
+            host,
+            &runner.config,
+            &accounts,
+            &metas,
+        )
+        .await;
+        if runner.config.telegram_enabled {
+            notified_ids.extend(signed_out_ids);
+        }
+        let turnstate_failed: HashMap<String, Option<store::Summary>> = metas
+            .iter()
+            .map(|(id, m)| (id.clone(), m.latest_failed_summary.clone()))
+            .collect();
+        let relogin_notified = crate::login::run_auto_relogins(
+            login,
+            host,
+            &accounts,
+            runner.config.telegram_enabled,
+            &turnstate_failed,
+        )
+        .await;
+        notified_ids.extend(relogin_notified);
         let mut delivered = 0;
         for account in &accounts {
+            if !notified_ids.contains(&account.account_id) {
+                continue;
+            }
             if crate::probe::telegram::dispatch(host, &runner.config, account).await {
                 delivered += 1;
             }
@@ -112,9 +144,16 @@ impl Scheduler {
         for (account_id, run_id) in runner.stale() {
             runner.abandon(host, &account_id, &run_id).await?;
         }
-        self.recover(runner, host, &accounts).await?;
+        self.recover(runner, host, &accounts, &metas).await?;
         // 判定变了的账号调整分组；不发探测，不受“发出真实探测”开关影响
-        if let Err(error) = groups.sync(runner, host, &accounts).await {
+        let group_snapshots: HashMap<String, store::GroupSnapshot> = metas
+            .iter()
+            .map(|(id, m)| (id.clone(), m.group.clone()))
+            .collect();
+        if let Err(error) = groups
+            .sync_with_snapshots(runner, host, &accounts, &group_snapshots)
+            .await
+        {
             host::log(
                 host,
                 "group_sync_failed",
@@ -122,6 +161,20 @@ impl Scheduler {
                 json!({"code": format!("{:?}", error.code)}),
             )
             .await;
+        }
+        // 每 24 小时检查并延迟清理从 CPR 删除超过 7 天的账号孤儿私有状态
+        if host.remaining_budget().is_none_or(|b| b.as_secs() >= 20) {
+            let live_ids: BTreeSet<String> =
+                accounts.iter().map(|a| a.account_id.clone()).collect();
+            if let Err(error) = store::sweep_removed_accounts(host, &live_ids, now).await {
+                host::log(
+                    host,
+                    "orphan_state_sweep_failed",
+                    LogLevel::Warn,
+                    json!({"code": format!("{:?}", error.code)}),
+                )
+                .await;
+            }
         }
         if !runner.config.probe_enabled {
             return Ok(());
@@ -152,7 +205,9 @@ impl Scheduler {
                 {
                     continue;
                 }
-                let last = self.last_started(host, account_id, method).await?;
+                let last = self
+                    .last_started(host, account_id, method, metas.get(account_id))
+                    .await?;
                 let interval =
                     i64::from(s.interval_minutes.max(runner.config.min_interval_minutes)) * 60_000;
                 let at = last.map_or(now, |l| l + interval);
@@ -254,20 +309,52 @@ impl Scheduler {
         state.last.insert(key, attempt);
     }
 
+    async fn preload_turnstate_metas(
+        &self,
+        host: &HostClient,
+        accounts: &[AuthRuntimeAccount],
+        now: i64,
+    ) -> HashMap<String, TurnstateMeta> {
+        let stale_before = now - STALE_MS;
+        let ids: Vec<String> = accounts
+            .iter()
+            .filter(|a| supported(a))
+            .map(|a| a.account_id.clone())
+            .collect();
+        stream::iter(ids)
+            .map(|id| async move {
+                store::turnstate_meta(host, &id, stale_before)
+                    .await
+                    .ok()
+                    .map(|meta| (id, meta))
+            })
+            .buffer_unordered(PRELOAD_CONCURRENCY)
+            .filter_map(std::future::ready)
+            .collect()
+            .await
+    }
+
     async fn last_started(
         &self,
         host: &HostClient,
         account_id: &str,
         method: Method,
+        preloaded: Option<&TurnstateMeta>,
     ) -> Result<Option<i64>, PluginFault> {
         let key = (account_id.to_owned(), method);
         if let Some(at) = lock(&self.state).last_started.get(&key) {
             return Ok(Some(*at));
         }
-        let at = store::history(host, account_id, method)
-            .await?
-            .last()
-            .map(|s| s.started_ms);
+        let at = if method == Method::Turnstate
+            && let Some(meta) = preloaded
+        {
+            meta.last_started_ms
+        } else {
+            store::history(host, account_id, method)
+                .await?
+                .last()
+                .map(|s| s.started_ms)
+        };
         if let Some(at) = at {
             lock(&self.state).last_started.insert(key, at);
         }
@@ -316,8 +403,10 @@ impl Scheduler {
         runner: &Runner,
         host: &HostClient,
         accounts: &[AuthRuntimeAccount],
-    ) {
+        metas: &HashMap<String, TurnstateMeta>,
+    ) -> Vec<String> {
         let now = now_ms();
+        let mut notified = Vec::new();
         for account in accounts.iter().filter(|a| supported(a)) {
             let id = &account.account_id;
             // 所有启用的账号都看（和开没开自动测票、真实探测无关）；在 CPR 停用的不算，也不发恢复通知
@@ -330,12 +419,15 @@ impl Scheduler {
                 None
             };
             let cached = lock(&self.state).blocked.get(id).cloned();
-            // 启动后每个账号读一次历史，之后只看内存
+            // 启动后每个账号读一次历史（优先复用本轮预读），之后只看内存
             let known = match cached {
                 Some(known) => known,
-                None => match store::blocked(host, id).await {
-                    Ok(known) => known,
-                    Err(_) => continue,
+                None => match metas.get(id) {
+                    Some(meta) => meta.blocked.clone(),
+                    None => match store::blocked(host, id).await {
+                        Ok(known) => known,
+                        Err(_) => continue,
+                    },
                 },
             };
             let Some((next, notice)) = Self::next_blocked(known.as_ref(), current.as_ref(), now)
@@ -355,6 +447,9 @@ impl Scheduler {
             .await
             {
                 Ok(()) => {
+                    if notice.is_some() && runner.config.telegram_enabled {
+                        notified.push(id.clone());
+                    }
                     lock(&self.state).blocked.insert(id.clone(), next);
                 }
                 Err(error) => {
@@ -368,6 +463,7 @@ impl Scheduler {
                 }
             }
         }
+        notified
     }
 
     /// 插件重启后，历史里还“进行中”的记录不会再有人推进：超时的标成中断
@@ -376,23 +472,54 @@ impl Scheduler {
         runner: &Runner,
         host: &HostClient,
         accounts: &[AuthRuntimeAccount],
+        metas: &HashMap<String, TurnstateMeta>,
     ) -> Result<(), PluginFault> {
         let now = now_ms();
         if now - lock(&self.state).recovered_ms < RECOVER_EVERY_MS {
             return Ok(());
         }
-        for account in accounts.iter().filter(|a| supported(a)) {
-            for method in Method::ALL {
-                for summary in store::history(host, &account.account_id, method).await? {
-                    if summary.status == Status::Running
-                        && summary.started_ms < now - STALE_MS
-                        && runner.running(&account.account_id).as_deref()
-                            != Some(summary.id.as_str())
-                    {
-                        runner
-                            .abandon(host, &account.account_id, &summary.id)
-                            .await?;
-                    }
+        let stale_before = now - STALE_MS;
+        let supported_ids: Vec<String> = accounts
+            .iter()
+            .filter(|a| supported(a))
+            .map(|a| a.account_id.clone())
+            .collect();
+        for id in &supported_ids {
+            let stale_ids = match metas.get(id) {
+                Some(meta) => meta.stale_running_ids.clone(),
+                None => store::history(host, id, Method::Turnstate)
+                    .await?
+                    .into_iter()
+                    .filter(|s| s.status == Status::Running && s.started_ms < stale_before)
+                    .map(|s| s.id)
+                    .collect(),
+            };
+            for run_id in stale_ids {
+                if runner.running(id).as_deref() != Some(run_id.as_str()) {
+                    runner.abandon(host, id, &run_id).await?;
+                }
+            }
+        }
+        // ModelTrace 只在每 10 分钟的 recover 窗口并发扫描一次
+        let modeltrace_stale: Vec<(String, Vec<String>)> = stream::iter(supported_ids)
+            .map(|id| async move {
+                let runs = store::history(host, &id, Method::Modeltrace).await?;
+                let ids: Vec<String> = runs
+                    .into_iter()
+                    .filter(|s| s.status == Status::Running && s.started_ms < stale_before)
+                    .map(|s| s.id)
+                    .collect();
+                Ok::<_, PluginFault>((id, ids))
+            })
+            .buffer_unordered(PRELOAD_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, run_ids) in modeltrace_stale {
+            for run_id in run_ids {
+                if runner.running(&id).as_deref() != Some(run_id.as_str()) {
+                    runner.abandon(host, &id, &run_id).await?;
                 }
             }
         }

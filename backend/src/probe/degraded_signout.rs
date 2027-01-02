@@ -18,7 +18,6 @@ use serde_json::json;
 use crate::chatgpt;
 use crate::clock::now_ms;
 use crate::devices;
-use crate::host as panel_host;
 use crate::probe::config::Config;
 use crate::probe::health::AutoSignOutNotice;
 use crate::probe::host;
@@ -160,7 +159,7 @@ enum SignOutOutcome {
 }
 
 async fn run_sign_out_all(host: &HostClient, account_id: &str) -> SignOutOutcome {
-    let account = match panel_host::account(host, account_id).await {
+    let account = match host::account(host, account_id).await {
         Ok(account) => account,
         Err(error) => {
             return SignOutOutcome::Failed {
@@ -360,11 +359,14 @@ pub async fn execute_for_account(
 }
 
 /// 维护任务兜底消费未完成的降智自动登出事件（例如测票刚完成时预算不足或进程重启）
+///
+/// 仅对预读快照中存在待处理事件的账号发起认领与登出；返回实际执行过登出的账号 ID（用于本轮即时派发 TG 通知）
 pub async fn reconcile_pending(
     host: &HostClient,
     probe_config: &Config,
     accounts: &[AuthRuntimeAccount],
-) -> usize {
+    metas: &std::collections::HashMap<String, store::TurnstateMeta>,
+) -> Vec<String> {
     let config = match store::degraded_signout_config(host).await {
         Ok((cfg, _)) => cfg,
         Err(error) => {
@@ -375,23 +377,28 @@ pub async fn reconcile_pending(
                 json!({"code": format!("{:?}", error.code)}),
             )
             .await;
-            return 0;
+            return Vec::new();
         }
     };
     if !config.enabled || config.plans.is_empty() {
-        return 0;
+        return Vec::new();
     }
-    let mut executed = 0;
-    for account in accounts
-        .iter()
-        .filter(|a| a.enabled && supported(a) && matches_plan(a, &config.plans))
-    {
-        if executed >= MAX_PER_RECONCILE || host.remaining_budget().is_some_and(|b| b < MIN_BUDGET)
+    let mut executed = Vec::new();
+    for account in accounts.iter().filter(|a| {
+        a.enabled
+            && supported(a)
+            && matches_plan(a, &config.plans)
+            && metas
+                .get(&a.account_id)
+                .is_none_or(|m| m.has_pending_degraded_signout)
+    }) {
+        if executed.len() >= MAX_PER_RECONCILE
+            || host.remaining_budget().is_some_and(|b| b < MIN_BUDGET)
         {
             break;
         }
         if execute_for_account(host, probe_config, account).await {
-            executed += 1;
+            executed.push(account.account_id.clone());
         }
     }
     executed

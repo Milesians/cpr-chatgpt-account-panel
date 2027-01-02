@@ -2155,3 +2155,88 @@ async fn relogin_forwards_cpr_400_instead_of_502_when_oauth_start_rejects() {
         1
     );
 }
+
+#[tokio::test]
+async fn auto_relogin_prefers_cpr_refresh_on_token_expired_before_password_login() {
+    let mut host = FakeHost::new(&["acct_a"]);
+    host.cpr_refresh_succeeds = true;
+    host.accounts[0]["access_token_expires_at_ms"] = json!(1_i64);
+    host.accounts[0]["has_refresh_token"] = json!(true);
+    let mut peer = Peer::start(json!({
+        "probeMaintenanceEnabled": true,
+        "fingerprintSyncHours": 0,
+        "telegramEnabled": true,
+        "telegramBotToken": "123456:ABCDEF_secret_token",
+        "telegramChatId": "-100123456",
+    }))
+    .await;
+
+    let (code, _) = peer
+        .api(
+            "POST",
+            "api/login/credentials",
+            "",
+            Some(json!({
+                "accountId": "acct_a",
+                "password": TEST_PASSWORD,
+                "totp": TEST_TOTP,
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200);
+    let (code, _) = peer
+        .api(
+            "POST",
+            "api/login/auto-login",
+            "",
+            Some(json!({
+                "accountId": "acct_a",
+                "enabled": true,
+            })),
+            &mut host,
+        )
+        .await;
+    assert_eq!(code, 200);
+
+    // 预期只发一次 Telegram 通知，不发起任何 auth.openai.com 登录请求
+    host.http
+        .push_back(ok(json!({"ok": true, "result": {"message_id": 1}})));
+    peer.reconcile(&mut host).await;
+
+    assert_eq!(host.cpr_refresh_calls, vec!["acct_a"]);
+    assert!(
+        host.cpr_oauth_starts.is_empty(),
+        "successful CPR refresh must skip full OAuth relogin"
+    );
+    assert!(
+        host.seen_http
+            .iter()
+            .all(|r| r.url.contains("api.telegram.org")),
+        "no OpenAI auth HTTP calls should occur when CPR refresh succeeds"
+    );
+    let tg_text = serde_json::from_slice::<Value>(&host.seen_http[0].body).unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        tg_text.contains("自动重登成功") && tg_text.contains("已通过 CPR 刷新令牌恢复"),
+        "{tg_text}"
+    );
+
+    let (code, status) = peer
+        .api("GET", "api/login/status", "id=acct_a", None, &mut host)
+        .await;
+    assert_eq!(code, 200, "{status}");
+    assert_eq!(status["account"]["autoLoginLast"]["success"], true);
+    assert!(
+        status["account"]["autoLoginLast"]["trigger"]
+            .as_str()
+            .unwrap()
+            .contains("已通过 CPR 刷新令牌恢复")
+    );
+
+    // 下一轮维护不应重复刷新
+    peer.reconcile(&mut host).await;
+    assert_eq!(host.cpr_refresh_calls.len(), 1);
+}

@@ -92,9 +92,52 @@ const all = computed<OverviewAccount[]>(() => {
   }
   return merged
 })
-const states = computed(() => new Map(all.value.map(a => [a.id, accountState(a)])))
-const stateOf = (a: OverviewAccount) => states.value.get(a.id) ?? 'empty'
-const planOf = (a: OverviewAccount) => (a.plan_type || 'unknown').toLowerCase()
+interface RowMeta {
+  state: CellState
+  plan: string
+  isProbe: boolean
+  isBlocked: boolean
+  hasGrace: boolean
+  hasPaymentProblem: boolean
+  hasAttention: boolean
+  proxyValue: string
+  groupIds: Set<string> | null
+  searchBlob: string
+  graceAt: number
+}
+
+const rowMetaById = computed(() => {
+  const map = new Map<string, RowMeta>()
+  for (const a of all.value) {
+    const acct = props.panel.get(a.id)
+    const state = accountState(a)
+    const isProbe = probeById.value.has(a.id)
+    const blocked = isBlocked(a)
+    const hasGrace = hasGracePeriod(acct)
+    const hasPaymentProblem = Boolean(
+      acct && (hasPaymentAnomaly(acct) || ['expired', 'inactive'].includes(acct.payment?.subscription_status ?? '')),
+    )
+    const hasAttention = needsAttention(a) || hasPaymentProblem
+    const proxy = acct?.proxy
+    const groups = acct?.groups
+    map.set(a.id, {
+      state,
+      plan: (a.plan_type || 'unknown').toLowerCase(),
+      isProbe,
+      isBlocked: blocked,
+      hasGrace,
+      hasPaymentProblem,
+      hasAttention,
+      proxyValue: proxyFilterOption(proxy)?.value ?? '',
+      groupIds: groups ? new Set(groups.map(g => g.id)) : null,
+      searchBlob: `${a.email ?? ''} ${a.name} ${proxySearchText(proxy)} ${groupSearchText(groups)}`.toLowerCase(),
+      graceAt: acct?.payment?.grace_ends_at_ms ?? Number.MAX_SAFE_INTEGER,
+    })
+  }
+  return map
+})
+const stateOf = (a: OverviewAccount) => rowMetaById.value.get(a.id)?.state ?? 'empty'
+const planOf = (a: OverviewAccount) => rowMetaById.value.get(a.id)?.plan ?? (a.plan_type || 'unknown').toLowerCase()
 const plans = computed(() => [...new Set(all.value.map(planOf))].sort())
 const planOptions = computed(() => [{ label: '全部类型', value: '' }, ...plans.value.map(p => ({ label: p === 'unknown' ? '未知类型' : p.toUpperCase(), value: p }))])
 const proxyOptions = computed(() => {
@@ -158,7 +201,7 @@ function resetFilters() {
   groupFilter.value = ''
 }
 function toggleProxyFilter(a: OverviewAccount) {
-  const val = proxyFilterOption(props.panel.get(a.id)?.proxy)?.value
+  const val = rowMetaById.value.get(a.id)?.proxyValue
   if (!val)
     return
   proxyFilter.value = proxyFilter.value === val ? '' : val
@@ -167,12 +210,8 @@ const accountGroups = (id: string) => props.panel.get(id)?.groups ?? []
 const visibleGroups = (id: string) => accountGroups(id).slice(0, 2)
 const extraGroupsCount = (id: string) => Math.max(0, accountGroups(id).length - 2)
 const groupsTooltip = (groups: AccountGroup[]) => groups.map(g => g.enabled ? g.name : `${g.name}（已停用）`).join('、')
-const paymentProblem = (a: OverviewAccount) => {
-  const panel = props.panel.get(a.id)
-  return !!panel && (hasPaymentAnomaly(panel) || ['expired', 'inactive'].includes(panel.payment?.subscription_status ?? ''))
-}
-const gracePeriod = (a: OverviewAccount) => hasGracePeriod(props.panel.get(a.id))
-const attention = (a: OverviewAccount) => needsAttention(a) || paymentProblem(a)
+const paymentProblem = (a: OverviewAccount) => rowMetaById.value.get(a.id)?.hasPaymentProblem ?? false
+const attention = (a: OverviewAccount) => rowMetaById.value.get(a.id)?.hasAttention ?? false
 const reloginable = (id: string) => !!props.panel.get(id)?.enabled && props.savedPasswords.has(id)
 const reloginNeeded = (id: string) => {
   const account = props.panel.get(id)
@@ -180,60 +219,92 @@ const reloginNeeded = (id: string) => {
 }
 const loginStatus = (id: string) => props.loginInfo?.get(id)
 
+// 单次遍历汇总全部筛选项计数，避免大列表每次响应式更新重扫 9 遍
 const filters = computed(() => {
-  const count = (pred: (s: CellState) => boolean) => all.value.filter(a => probeById.value.has(a.id) && pred(stateOf(a))).length
+  let attentionCount = 0
+  let degradedCount = 0
+  let suspectCount = 0
+  let blockedCount = 0
+  let graceCount = 0
+  let paymentCount = 0
+  let okCount = 0
+  let unknownCount = 0
+  let emptyCount = 0
+  for (const m of rowMetaById.value.values()) {
+    if (m.hasAttention)
+      attentionCount++
+    if (m.isBlocked)
+      blockedCount++
+    if (m.hasGrace)
+      graceCount++
+    if (m.hasPaymentProblem)
+      paymentCount++
+    if (m.isProbe) {
+      if (m.state === 'degraded')
+        degradedCount++
+      else if (m.state === 'suspect')
+        suspectCount++
+      else if (m.state === 'ok')
+        okCount++
+      else if (m.state === 'unknown' || m.state === 'running')
+        unknownCount++
+      else if (m.state === 'empty')
+        emptyCount++
+    }
+  }
   return [
     { value: 'all', label: '全部', state: null, count: all.value.length },
-    { value: 'attention', label: '需要关注', state: 'degraded', count: all.value.filter(attention).length },
-    { value: 'degraded', label: '降智', state: 'degraded', count: count(s => s === 'degraded') },
-    { value: 'suspect', label: '疑似', state: 'suspect', count: count(s => s === 'suspect') },
-    { value: 'blocked', label: '探测受阻', state: 'blocked', count: all.value.filter(isBlocked).length },
-    { value: 'grace', label: '订阅宽限期', state: 'degraded', count: all.value.filter(gracePeriod).length },
-    { value: 'payment', label: '订阅异常', state: 'suspect', count: all.value.filter(paymentProblem).length },
-    { value: 'ok', label: '正常', state: 'ok', count: count(s => s === 'ok') },
-    { value: 'unknown', label: '未判定', state: 'unknown', count: count(s => s === 'unknown' || s === 'running') },
-    { value: 'empty', label: '没有探测', state: 'empty', count: count(s => s === 'empty') },
+    { value: 'attention', label: '需要关注', state: 'degraded', count: attentionCount },
+    { value: 'degraded', label: '降智', state: 'degraded', count: degradedCount },
+    { value: 'suspect', label: '疑似', state: 'suspect', count: suspectCount },
+    { value: 'blocked', label: '探测受阻', state: 'blocked', count: blockedCount },
+    { value: 'grace', label: '订阅宽限期', state: 'degraded', count: graceCount },
+    { value: 'payment', label: '订阅异常', state: 'suspect', count: paymentCount },
+    { value: 'ok', label: '正常', state: 'ok', count: okCount },
+    { value: 'unknown', label: '未判定', state: 'unknown', count: unknownCount },
+    { value: 'empty', label: '没有探测', state: 'empty', count: emptyCount },
   ] as const
 })
 
+const normalizedQuery = computed(() => search.value.trim().toLowerCase())
+
 function matches(a: OverviewAccount) {
-  const s = stateOf(a)
-  if (filter.value === 'attention' && !attention(a))
+  const m = rowMetaById.value.get(a.id)
+  if (!m)
     return false
-  if (filter.value === 'blocked' && !isBlocked(a))
+  if (filter.value === 'attention' && !m.hasAttention)
     return false
-  if (filter.value === 'unknown' && s !== 'unknown' && s !== 'running')
+  if (filter.value === 'blocked' && !m.isBlocked)
     return false
-  if (filter.value === 'grace' && !gracePeriod(a))
+  if (filter.value === 'unknown' && m.state !== 'unknown' && m.state !== 'running')
     return false
-  if (filter.value === 'payment' && !paymentProblem(a))
+  if (filter.value === 'grace' && !m.hasGrace)
     return false
-  if (!['all', 'attention', 'blocked', 'unknown', 'grace', 'payment'].includes(filter.value) && (!probeById.value.has(a.id) || s !== filter.value))
+  if (filter.value === 'payment' && !m.hasPaymentProblem)
     return false
-  if (plan.value && planOf(a) !== plan.value)
+  if (!['all', 'attention', 'blocked', 'unknown', 'grace', 'payment'].includes(filter.value) && (!m.isProbe || m.state !== filter.value))
     return false
-  const acct = props.panel.get(a.id)
-  const proxy = acct?.proxy
-  if (proxyFilter.value && proxyFilterOption(proxy)?.value !== proxyFilter.value)
+  if (plan.value && m.plan !== plan.value)
     return false
-  const groups = acct?.groups
+  if (proxyFilter.value && m.proxyValue !== proxyFilter.value)
+    return false
   if (groupFilter.value) {
     if (groupFilter.value === '__ungrouped__') {
-      if (!groups || groups.length > 0)
+      if (!m.groupIds || m.groupIds.size > 0)
         return false
     }
     else if (groupFilter.value.startsWith('group:')) {
       const gid = groupFilter.value.slice('group:'.length)
-      if (!groups?.some(g => g.id === gid))
+      if (!m.groupIds?.has(gid))
         return false
     }
   }
-  const q = search.value.trim().toLowerCase()
-  return !q || `${a.email ?? ''} ${a.name} ${proxySearchText(proxy)} ${groupSearchText(groups)}`.toLowerCase().includes(q)
+  const q = normalizedQuery.value
+  return !q || m.searchBlob.includes(q)
 }
 const rateValue = (a: OverviewAccount) => a.rate.judged ? a.rate.ok / a.rate.judged : 2
 const name = (a: OverviewAccount) => a.email || a.name
-const graceAt = (a: OverviewAccount) => props.panel.get(a.id)?.payment?.grace_ends_at_ms ?? Number.MAX_SAFE_INTEGER
+const graceAt = (a: OverviewAccount) => rowMetaById.value.get(a.id)?.graceAt ?? Number.MAX_SAFE_INTEGER
 const accounts = computed(() => all.value.filter(matches).sort((x, y) => {
   if (sort.value === 'rate')
     return rateValue(x) - rateValue(y) || name(x).localeCompare(name(y))

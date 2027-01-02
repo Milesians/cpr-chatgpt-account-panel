@@ -210,13 +210,22 @@ impl Login {
         }
     }
 
-    fn begin_progress(&self, account_id: &str, stage: &str, label: &str) -> ProgressGuard<'_> {
-        let token = self.next_progress_token.fetch_add(1, Ordering::Relaxed);
+    /// 原子抢占指定账号的登录进度槽位，防止手动重登与后台自动重登（或并发点击）对同一账号同时执行
+    fn try_begin_progress(
+        &self,
+        account_id: &str,
+        stage: &str,
+        label: &str,
+    ) -> Result<ProgressGuard<'_>, LoginProgress> {
         let now = now_ms();
         let mut map = self
             .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = map.get(account_id) {
+            return Err(existing.progress.clone());
+        }
+        let token = self.next_progress_token.fetch_add(1, Ordering::Relaxed);
         map.insert(
             account_id.to_owned(),
             InFlightLogin {
@@ -230,11 +239,18 @@ impl Login {
                 },
             },
         );
-        ProgressGuard {
+        Ok(ProgressGuard {
             login: self,
             account_id: account_id.to_owned(),
             token,
-        }
+        })
+    }
+
+    fn is_in_flight(&self, account_id: &str) -> bool {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(account_id)
     }
 
     fn update_progress(&self, account_id: &str, token: u64, stage: &str, label: &str) {
@@ -406,12 +422,17 @@ async fn handle_status(
         }));
     }
 
+    const STATUS_CONCURRENCY: usize = 16;
     let cpr_accounts = host::openai_accounts(host).await?;
-    let mut accounts = Vec::new();
-    for acct in cpr_accounts.into_iter().filter(supported) {
-        let (rec, _) = load_record(host, &acct.account_id).await?;
-        accounts.push(build_account_status(login, &acct, &rec, now));
-    }
+    let accounts: Vec<AccountLoginStatus> =
+        stream::iter(cpr_accounts.into_iter().filter(supported))
+            .map(|acct| async move {
+                let (rec, _) = load_record(host, &acct.account_id).await?;
+                Ok::<_, PluginFault>(build_account_status(login, &acct, &rec, now))
+            })
+            .buffered(STATUS_CONCURRENCY)
+            .try_collect()
+            .await?;
     Ok(json!({
         "oauthRedirect": login.redirect_url,
         "accounts": accounts,
@@ -777,7 +798,15 @@ async fn handle_run_login(
     rec.identity = identity.clone();
 
     let mut acct = acct;
-    let progress_guard = login.begin_progress(account_id, "prepare", "检查账号凭据");
+    let progress_guard = login
+        .try_begin_progress(account_id, "prepare", "检查账号凭据")
+        .map_err(|_| {
+            ApiError::new(
+                409,
+                "login_in_progress",
+                "该账号正在登录中，请等待当前登录完成",
+            )
+        })?;
     let progress_token = progress_guard.token;
 
     let admin = Admin::new(host);
@@ -2060,6 +2089,8 @@ const MAX_AUTO_RELOGINS_PER_RECONCILE: usize = 2;
 struct AutoLoginTrigger {
     key: String,
     reason: String,
+    /// 是否由访问令牌过期触发（此时优先尝试 CPR 官方 `refresh`，失败再降级密码+2FA 重登）
+    prefer_cpr_refresh: bool,
 }
 
 /// 账号是否处于手动/自动“登出所有设备”后的自动重登取消状态：
@@ -2081,6 +2112,7 @@ async fn auto_login_trigger(
     host: &HostClient,
     acct: &AuthRuntimeAccount,
     rec: &StoredLoginRecord,
+    preloaded_turnstate_failed: Option<Option<&crate::probe::store::Summary>>,
 ) -> Result<Option<AutoLoginTrigger>, PluginFault> {
     let now = now_ms();
     if let Some(sign_out) = &rec.auto_login_sign_out
@@ -2093,6 +2125,7 @@ async fn auto_login_trigger(
         return Ok(Some(AutoLoginTrigger {
             key: format!("credential_state:{revision}:{}", acct.credential_state),
             reason: format!("CPR 标记账号凭据为 {}", acct.credential_state),
+            prefer_cpr_refresh: false,
         }));
     }
     if acct
@@ -2102,6 +2135,7 @@ async fn auto_login_trigger(
         return Ok(Some(AutoLoginTrigger {
             key: format!("token_expired:{revision}"),
             reason: "访问令牌已过期或即将过期".to_owned(),
+            prefer_cpr_refresh: acct.has_refresh_token,
         }));
     }
     if let Some(signal) = &rec.auto_login_signal
@@ -2115,9 +2149,11 @@ async fn auto_login_trigger(
                 "ChatGPT 查询返回 401（{}）",
                 crate::probe::verdict::one_line(&signal.message, 160)
             ),
+            prefer_cpr_refresh: false,
         }));
     }
-    if let Some((started_ms, message)) = latest_unauthorized_probe(host, &acct.account_id).await?
+    if let Some((started_ms, message)) =
+        latest_unauthorized_probe(host, &acct.account_id, preloaded_turnstate_failed).await?
         && rec
             .last_login_at_ms
             .is_none_or(|last_login| started_ms > last_login)
@@ -2129,6 +2165,7 @@ async fn auto_login_trigger(
                 crate::probe::verdict::one_line(&message, 160),
                 crate::probe::telegram::beijing_time(started_ms)
             ),
+            prefer_cpr_refresh: false,
         }));
     }
     Ok(None)
@@ -2137,21 +2174,26 @@ async fn auto_login_trigger(
 async fn latest_unauthorized_probe(
     host: &HostClient,
     account_id: &str,
+    preloaded_turnstate_failed: Option<Option<&crate::probe::store::Summary>>,
 ) -> Result<Option<(i64, String)>, PluginFault> {
     use crate::probe::store::{Method, Status};
 
     let mut latest: Option<(i64, String)> = None;
     for method in Method::ALL {
-        let Some(summary) = crate::probe::store::history(host, account_id, method)
-            .await?
-            .into_iter()
-            .next_back()
-        else {
+        let summary = if method == Method::Turnstate
+            && let Some(preloaded) = preloaded_turnstate_failed
+        {
+            preloaded.cloned()
+        } else {
+            crate::probe::store::history(host, account_id, method)
+                .await?
+                .into_iter()
+                .next_back()
+                .filter(|s| s.status == Status::Failed && s.detail)
+        };
+        let Some(summary) = summary else {
             continue;
         };
-        if summary.status != Status::Failed || !summary.detail {
-            continue;
-        }
         let Some((run, _)) = crate::probe::store::run(host, &summary.id).await? else {
             continue;
         };
@@ -2171,18 +2213,55 @@ async fn latest_unauthorized_probe(
     Ok(latest)
 }
 
+/// 令牌过期触发自动恢复时，先尝试经 CPR 官方 `POST /api/admin/accounts/refresh` 使用现有刷新令牌续期；
+/// 只有当 CPR 确认恢复为 `ready` 且访问令牌不再临期时返回 `Ok(true)`，其余情况降级走密码+2FA 重登
+async fn try_cpr_token_refresh(
+    login: &Login,
+    host: &HostClient,
+    account_id: &str,
+) -> Result<bool, ApiError> {
+    let _guard = login
+        .try_begin_progress(account_id, "refresh", "尝试经 CPR 刷新访问令牌")
+        .map_err(|_| ApiError::new(409, "login_in_progress", "该账号正在登录中，跳过自动刷新"))?;
+    if Admin::new(host).refresh_account(account_id).await.is_err() {
+        return Ok(false);
+    }
+    let Ok(refreshed) = host::account(host, account_id).await else {
+        return Ok(false);
+    };
+    let now = now_ms();
+    let healthy = refreshed.credential_state == "ready"
+        && refreshed
+            .access_token_expires_at_ms
+            .is_none_or(|expires| expires > now + 30_000);
+    Ok(healthy)
+}
+
 /// 维护任务调用：给开了账号级自动重登的账号检查一次失效信号。
+/// 返回本轮入队了 TG 通知的账号 ID（供本轮维护立刻派发）
 pub(crate) async fn run_auto_relogins(
     login: &Login,
     host: &HostClient,
     accounts: &[AuthRuntimeAccount],
     telegram_enabled: bool,
-) -> usize {
-    let mut attempted = 0;
-    for acct in accounts
+    turnstate_failed: &HashMap<String, Option<crate::probe::store::Summary>>,
+) -> Vec<String> {
+    const RECORD_CONCURRENCY: usize = 16;
+    let eligible: Vec<&AuthRuntimeAccount> = accounts
         .iter()
         .filter(|acct| acct.enabled && supported(acct))
-    {
+        .collect();
+    let eligible_ids: Vec<String> = eligible.iter().map(|a| a.account_id.clone()).collect();
+    let loaded_records: Vec<Result<StoredLoginRecord, PluginFault>> = stream::iter(eligible_ids)
+        .map(|id| async move { load_record(host, &id).await.map(|(rec, _)| rec) })
+        .buffered(RECORD_CONCURRENCY)
+        .collect()
+        .await;
+    let loaded = eligible.into_iter().zip(loaded_records);
+
+    let mut attempted = 0usize;
+    let mut notified = Vec::new();
+    for (acct, rec_res) in loaded {
         if attempted >= MAX_AUTO_RELOGINS_PER_RECONCILE
             || host
                 .remaining_budget()
@@ -2190,8 +2269,8 @@ pub(crate) async fn run_auto_relogins(
         {
             break;
         }
-        let mut rec = match load_record(host, &acct.account_id).await {
-            Ok((rec, _)) => rec,
+        let mut rec = match rec_res {
+            Ok(rec) => rec,
             Err(error) => {
                 host::log(
                     host,
@@ -2224,7 +2303,11 @@ pub(crate) async fn run_auto_relogins(
         if !rec.auto_login_enabled || rec.password.as_ref().is_none_or(String::is_empty) {
             continue;
         }
-        let trigger = match auto_login_trigger(host, acct, &rec).await {
+        if login.is_in_flight(&acct.account_id) {
+            continue;
+        }
+        let preloaded_failed = turnstate_failed.get(&acct.account_id).map(Option::as_ref);
+        let trigger = match auto_login_trigger(host, acct, &rec, preloaded_failed).await {
             Ok(Some(trigger)) => trigger,
             Ok(None) => continue,
             Err(error) => {
@@ -2242,32 +2325,57 @@ pub(crate) async fn run_auto_relogins(
             continue;
         }
 
-        attempted += 1;
-        let result = handle_run_login(
-            login,
-            host,
-            RunLoginRequest {
-                account_id: acct.account_id.clone(),
-                save_credentials: false,
-                ..RunLoginRequest::default()
-            },
-        )
-        .await;
-        let (success, error) = match result {
-            Ok(_) => (true, None),
-            Err(error) => (
-                false,
-                Some(format!(
-                    "{}（{}）",
-                    crate::probe::verdict::one_line(&error.message, 240),
-                    error.code
-                )),
-            ),
+        let mut trigger_reason = trigger.reason.clone();
+        let mut refreshed_via_cpr = false;
+        if trigger.prefer_cpr_refresh {
+            match try_cpr_token_refresh(login, host, &acct.account_id).await {
+                Ok(true) => {
+                    refreshed_via_cpr = true;
+                    trigger_reason = format!("{trigger_reason}（已通过 CPR 刷新令牌恢复）");
+                }
+                Ok(false) => {}
+                Err(err) if err.code == "login_in_progress" => continue,
+                Err(_) => {}
+            }
+        }
+
+        let (success, error) = if refreshed_via_cpr {
+            attempted += 1;
+            (true, None)
+        } else {
+            let result = handle_run_login(
+                login,
+                host,
+                RunLoginRequest {
+                    account_id: acct.account_id.clone(),
+                    save_credentials: false,
+                    ..RunLoginRequest::default()
+                },
+            )
+            .await;
+            match result {
+                Ok(_) => {
+                    attempted += 1;
+                    (true, None)
+                }
+                Err(error) if error.code == "login_in_progress" => continue,
+                Err(error) => {
+                    attempted += 1;
+                    (
+                        false,
+                        Some(format!(
+                            "{}（{}）",
+                            crate::probe::verdict::one_line(&error.message, 240),
+                            error.code
+                        )),
+                    )
+                }
+            }
         };
         let at_ms = now_ms();
         let attempt = AutoLoginAttempt {
             at_ms,
-            trigger: trigger.reason.clone(),
+            trigger: trigger_reason.clone(),
             success,
             error: error.clone(),
         };
@@ -2275,6 +2383,10 @@ pub(crate) async fn run_auto_relogins(
             rec.auto_login_trigger_key = Some(trigger.key.clone());
             rec.auto_login_last = Some(attempt.clone());
             rec.auto_login_signal = None;
+            if refreshed_via_cpr {
+                rec.last_login_at_ms = Some(at_ms);
+                rec.last_error = None;
+            }
             Ok(())
         })
         .await
@@ -2288,7 +2400,7 @@ pub(crate) async fn run_auto_relogins(
             .await;
         }
         let notice = crate::probe::health::AutoLoginNotice {
-            trigger: trigger.reason,
+            trigger: trigger_reason,
             success,
             error,
         };
@@ -2307,6 +2419,8 @@ pub(crate) async fn run_auto_relogins(
                 json!({"account_id": acct.account_id, "code": format!("{:?}", error.code)}),
             )
             .await;
+        } else if telegram_enabled {
+            notified.push(acct.account_id.clone());
         }
         host::log(
             host,
@@ -2320,11 +2434,14 @@ pub(crate) async fn run_auto_relogins(
             } else {
                 LogLevel::Warn
             },
-            json!({"account_id": acct.account_id}),
+            json!({
+                "account_id": acct.account_id,
+                "via": if refreshed_via_cpr { "cpr_refresh" } else { "oauth_relogin" },
+            }),
         )
         .await;
     }
-    attempted
+    notified
 }
 
 /// 普通查询先把 401 持久化，下一轮维护会按账号开关尝试自动重登。
@@ -2488,7 +2605,15 @@ mod tests {
         );
 
         {
-            let guard = login.begin_progress("acct_1", "prepare", "读取账号出口");
+            let guard = login
+                .try_begin_progress("acct_1", "prepare", "读取账号出口")
+                .expect("first acquire succeeds");
+            assert!(
+                login
+                    .try_begin_progress("acct_1", "prepare", "并发重复登录")
+                    .is_err(),
+                "concurrent login for the same account must be rejected"
+            );
             let token = guard.token;
 
             let one = handle_progress(&login, &HashMap::from([("id".into(), "acct_1".into())]));

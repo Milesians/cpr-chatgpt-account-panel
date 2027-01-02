@@ -85,6 +85,7 @@ pub struct FakeHost {
     /// 模拟 `host.services.call("accounts.subscription")` 的返回序列（`{"Ok": Option<ProviderSubscription>}` 或 `{"Err": ServiceError}`）
     pub subscriptions: VecDeque<Value>,
     pub seen_subscriptions: Vec<(String, Option<String>)>,
+    pub state_gets: Vec<(String, String)>,
     pub calls: Vec<String>,
     pub last_oauth_state: String,
     /// 假的 CPR 管理接口（经 `host.http.dispatch` 调宿主路由）
@@ -102,6 +103,9 @@ pub struct FakeHost {
     pub cpr_admin_calls: Vec<String>,
     pub cpr_oauth_starts: Vec<Value>,
     pub cpr_oauth_completes: Vec<Value>,
+    /// 若为 true，`POST /api/admin/accounts/refresh` 模拟 CPR 用 refresh_token 成功续期；默认 false 返回 400 触发降级重登
+    pub cpr_refresh_succeeds: bool,
+    pub cpr_refresh_calls: Vec<String>,
     /// 模拟 `GET /api/admin/accounts/devices` 的 `(HTTP 状态码, 信封)` 队列
     pub cpr_devices_replies: VecDeque<(u16, Value)>,
     /// 模拟 `POST /api/admin/accounts/devices/sign-out` 的 `(HTTP 状态码, 信封)` 队列
@@ -273,6 +277,35 @@ impl FakeHost {
                     },
                     "credentialConfiguration": null,
                 }))
+            }
+            ("POST", "/api/admin/accounts/refresh") => {
+                let body: Value = serde_json::from_slice(payload).unwrap();
+                let id = body["accountId"]
+                    .as_str()
+                    .expect("refresh needs accountId")
+                    .to_owned();
+                self.cpr_refresh_calls.push(id.clone());
+                if !self.cpr_refresh_succeeds {
+                    return (
+                        400,
+                        json!({"code": 400, "message": "刷新令牌已过期，请重新授权", "data": null}),
+                    );
+                }
+                let Some(acct) = self
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a["account_id"] == id.as_str())
+                else {
+                    return (
+                        404,
+                        json!({"code": 404, "message": "账号不存在", "data": null}),
+                    );
+                };
+                let next_rev = acct["credential_revision"].as_u64().unwrap_or(1) + 1;
+                acct["credential_revision"] = json!(next_rev);
+                acct["credential_state"] = json!("ready");
+                acct["access_token_expires_at_ms"] = json!(4_102_444_800_000_i64);
+                ok(json!({"accountId": id, "refreshed": true}))
             }
             ("POST", "/api/admin/accounts/oauth/start") => {
                 let body: Value = serde_json::from_slice(payload).unwrap();
@@ -714,6 +747,7 @@ impl FakeHost {
                     params["namespace"].as_str().unwrap().to_owned(),
                     params["key"].as_str().unwrap().to_owned(),
                 );
+                self.state_gets.push(key.clone());
                 let record = self
                     .state
                     .get(&key)

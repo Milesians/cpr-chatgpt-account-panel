@@ -4,7 +4,7 @@ import type { ReloginTarget } from '../login/ReloginDialog.vue'
 import { ZButton, ZDialog, ZEmpty, ZTag } from '@codex-proxy/ui'
 import { KeyRound, Laptop, LogOut, MapPin, RefreshCw } from '@lucide/vue'
 import { computed, nextTick, ref, watch } from 'vue'
-import { api } from '../api'
+import { api, ApiError } from '../api'
 import { dateTime } from '../format'
 import ReloginDialog from '../login/ReloginDialog.vue'
 
@@ -25,10 +25,11 @@ const error = ref('')
 const notice = ref('')
 let loadSeq = 0
 
-async function load() {
+async function load(preserveError = false) {
   const seq = ++loadSeq
   loading.value = true
-  error.value = ''
+  if (!preserveError)
+    error.value = ''
   try {
     const res = (await api.devices(props.accountId)).devices
     if (seq === loadSeq)
@@ -106,8 +107,11 @@ async function executeSignOut(target: SignOutTarget) {
   error.value = ''
   notice.value = ''
   cprVoided.value = false
+  let succeeded = false
+  let shouldRefresh = false
   try {
     const r = await api.signOut(props.accountId, target)
+    succeeded = true
     cprVoided.value = Boolean(r.cpr_voided || r.all_requested)
     notice.value = r.all_requested
       ? '已向 ChatGPT 请求登出所有设备（最多可能需要 30 分钟生效），CPR 令牌失效后需要重新登录写回 CPR'
@@ -116,18 +120,28 @@ async function executeSignOut(target: SignOutTarget) {
         : `已登出 ${r.signed_out} 台设备`
   }
   catch (e) {
-    error.value = (e as Error).message
+    const err = e as Error
+    if (err instanceof ApiError && (err.code === 'devices_changed' || err.code === 'device_not_found')) {
+      shouldRefresh = true
+      error.value = `${err.message}（已自动刷新设备列表，请重新操作）`
+    }
+    else {
+      error.value = err.message
+    }
   }
   finally {
     working.value = false
     confirmOpen.value = false
   }
-  if (!cprVoided.value) {
-    await load()
-  }
-  else {
+  if (cprVoided.value) {
     devices.value = null
     emit('loginUpdated')
+  }
+  else if (succeeded) {
+    await load()
+  }
+  else if (shouldRefresh) {
+    await load(true)
   }
 }
 
@@ -195,7 +209,7 @@ function onReloginFailed(payload: { message: string }) {
           :loading="loading"
           :disabled="!!blocked"
           :title="blocked ?? (devices ? '重新读取登录设备列表' : '读取登录设备列表')"
-          @click="load"
+          @click="load()"
         >
           <RefreshCw v-if="devices || loading" :size="13" aria-hidden="true" />
           <Laptop v-else :size="13" aria-hidden="true" />
